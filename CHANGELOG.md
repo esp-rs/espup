@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Fix slow shell startup by no longer checking `crates.io` for updates in the `completion` subcommand (#609)
+- Fix RUSTSEC-2026-0592 by updating `url` to 2.5.9 (#616)
+- Fix RUSTSEC-2026-0594 by updating `cookie` to 0.18.4 (#616)
+- Fix RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659 by updating `serde_json` to 1.0.157 (#616)
 
 ### Changed
 
