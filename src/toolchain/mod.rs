@@ -38,7 +38,7 @@ use zip::ZipArchive;
 pub mod gcc;
 pub mod llvm;
 pub mod rust;
-#[cfg(any(windows, test))]
+mod swap;
 mod version_marker;
 
 lazy_static::lazy_static! {
@@ -481,6 +481,7 @@ pub async fn install(args: InstallOpts, install_mode: InstallMode) -> Result<()>
         || targets.contains(&Target::ESP32S2)
         || targets.contains(&Target::ESP32S3)
     {
+        XtensaRust::check_host_support(&xtensa_rust_version, &host_triple)?;
         Some(XtensaRust::new(
             &xtensa_rust_version,
             &host_triple,

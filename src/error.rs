@@ -79,6 +79,26 @@ pub enum Error {
     #[error("Failed to remove '{0}'")]
     RemoveDirectory(String),
 
+    #[diagnostic(code(espup::toolchain::rust::replace_toolchain))]
+    #[error(
+        "Failed to replace the Xtensa Rust toolchain in '{toolchain}', the previous files were restored: {error}"
+    )]
+    ReplaceToolchain {
+        toolchain: String,
+        error: std::io::Error,
+    },
+
+    #[diagnostic(code(espup::toolchain::rust::restore_toolchain))]
+    #[error(
+        "Failed to replace the Xtensa Rust toolchain in '{toolchain}' ({error}) and to restore the previous files ({restore_error}). They were kept in '{backup}'"
+    )]
+    RestoreToolchain {
+        toolchain: String,
+        error: std::io::Error,
+        restore_error: std::io::Error,
+        backup: String,
+    },
+
     #[error(transparent)]
     ZipError(#[from] zip::result::ZipError),
 
@@ -108,6 +128,16 @@ pub enum Error {
     #[diagnostic(code(espup::host_triple::unsupported_host_triple))]
     #[error("Host triple '{0}' is not supported")]
     UnsupportedHostTriple(String),
+
+    #[diagnostic(code(espup::toolchain::rust::unsupported_host_version))]
+    #[error(
+        "Xtensa Rust {version} is not available for host '{host}': {last_version} was the last version released for it. Use '-v {last_version}' to install that version"
+    )]
+    UnsupportedHostVersion {
+        host: String,
+        version: String,
+        last_version: String,
+    },
 
     #[diagnostic(code(espup::targets::unsupported_target))]
     #[error("Target '{0}' is not supported")]

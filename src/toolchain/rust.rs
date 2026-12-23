@@ -8,6 +8,8 @@ use crate::{
         gcc::{RISCV_GCC, XTENSA_GCC},
         github_latest_release_tag, github_query,
         llvm::CLANG_NAME,
+        swap::{SwapError, swap_toolchain},
+        version_marker::VersionMarker,
     },
 };
 use async_trait::async_trait;
@@ -15,18 +17,16 @@ use directories::BaseDirs;
 use log::{debug, info, warn};
 use miette::Result;
 use regex::Regex;
-#[cfg(unix)]
-use std::fs::create_dir_all;
 use std::{
     env,
+    ffi::OsStr,
     fmt::Debug,
-    fs::read_dir,
+    fs::{create_dir_all, read_dir},
     io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
-#[cfg(unix)]
-use tempfile::tempdir_in;
+use tempfile::Builder;
 use tokio::fs::{remove_dir_all, remove_file};
 
 /// Xtensa Rust Toolchain repository
@@ -45,6 +45,9 @@ pub const RE_EXTENDED_SEMANTIC_VERSION: &str = r"^(?P<major>0|[1-9]\d*)\.(?P<min
 /// Matches version strings with 1-4 parts.
 pub const RE_ANY_SEMANTIC_VERSION: &str =
     r"^(0|[1-9]\d*)(\.(0|[1-9]\d*)(\.(0|[1-9]\d*)(\.(0|[1-9]\d*))?)?)?$";
+
+/// File recording a complete installation of the Xtensa Rust toolchain.
+pub(super) const RUST_MARKER: &str = ".espup-installed";
 
 #[derive(Debug, Clone, Default)]
 pub struct XtensaRust {
@@ -192,79 +195,56 @@ impl XtensaRust {
         }
     }
 
-    /// Removes the Xtensa Rust toolchain.
-    pub async fn uninstall(toolchain_path: &Path) -> Result<(), Error> {
-        info!("Uninstalling Xtensa Rust toolchain");
-        let dir = read_dir(toolchain_path)?;
-        for entry in dir {
-            let entry_path = entry.unwrap().path();
-            let entry_name = entry_path.display().to_string();
-            if !entry_name.contains(RISCV_GCC)
-                && !entry_name.contains(XTENSA_GCC)
-                && !entry_name.contains(CLANG_NAME)
-            {
-                if entry_path.is_dir() {
-                    remove_dir_all(Path::new(&entry_name))
-                        .await
-                        .map_err(|_| Error::RemoveDirectory(entry_name))?;
-                } else {
-                    remove_file(&entry_name).await?;
-                }
-            }
+    /// Checks that the requested version was released for the host.
+    pub(super) fn check_host_support(version: &str, host_triple: &HostTriple) -> Result<(), Error> {
+        // Hosts that esp-rs/rust-build no longer releases toolchains for.
+        let last_version = match host_triple {
+            // See https://github.com/esp-rs/rust-build/issues/311
+            HostTriple::X86_64AppleDarwin => "1.90.0.0",
+            HostTriple::X86_64PcWindowsGnu => "1.87.0.0",
+            _ => return Ok(()),
+        };
+        let components = |version: &str| -> Option<Vec<u64>> {
+            version.split('.').map(|part| part.parse().ok()).collect()
+        };
+        if components(version) > components(last_version) {
+            return Err(Error::UnsupportedHostVersion {
+                host: host_triple.to_string(),
+                version: version.to_string(),
+                last_version: last_version.to_string(),
+            });
         }
         Ok(())
     }
-}
 
-#[async_trait]
-impl Installable for XtensaRust {
-    async fn install(&self) -> Result<Vec<String>, Error> {
-        if self.toolchain_destination.exists() {
-            let toolchain_name = format!(
-                "+{}",
-                self.toolchain_destination
-                    .file_name()
-                    .unwrap()
-                    .to_str()
-                    .unwrap(),
-            );
-            let rustc_version = Command::new("rustc")
-                .args([&toolchain_name, "--version"])
-                .stdout(Stdio::piped())
-                .output()?;
-            let output = String::from_utf8_lossy(&rustc_version.stdout);
-            if rustc_version.status.success() && output.contains(&self.version) {
-                warn!(
-                    "Previous installation of Xtensa Rust {} exists in: '{}'. Reusing this installation",
-                    self.version,
-                    self.toolchain_destination.display()
-                );
-                return Ok(vec![]);
-            } else {
-                if !rustc_version.status.success() {
-                    warn!("Failed to detect version of Xtensa Rust, reinstalling it");
-                }
-                Self::uninstall(&self.toolchain_destination).await?;
-            }
-        }
+    /// Content of the marker of a complete installation.
+    ///
+    /// Includes the host, so an installation for the wrong host is not reused.
+    fn marker_content(&self) -> String {
+        format!("{}-{}", self.version, self.host_triple)
+    }
 
-        info!("Installing Xtensa Rust {} toolchain", self.version);
+    /// Whether this version is completely installed.
+    ///
+    /// Does not run `rustc`, which can fail on hosts that need to patch the
+    /// installed binaries, such as NixOS.
+    fn is_installed(&self) -> bool {
+        VersionMarker::new(self.toolchain_destination.join(RUST_MARKER))
+            .matches(&self.marker_content())
+            && rustc_path(&self.toolchain_destination).is_file()
+    }
 
+    /// Downloads the complete toolchain into `staged`, using `work_dir` for temporary files.
+    async fn stage(&self, work_dir: &Path, staged: &Path) -> Result<(), Error> {
         #[cfg(unix)]
-        if cfg!(unix) {
-            let path = get_rustup_home().join("tmp");
-            if !path.exists() {
-                info!("Creating directory: '{}'", path.display());
-                create_dir_all(&path)
-                    .map_err(|_| Error::CreateDirectory(path.display().to_string()))?;
-            }
-            let tmp_dir = tempdir_in(path)?;
-            let tmp_dir_path = &tmp_dir.path().display().to_string();
+        {
+            let dist_dir = work_dir.join("dist");
+            let dist_dir_path = &dist_dir.display().to_string();
 
             download_file(
                 self.src_dist_url.clone(),
                 "rust-src.tar.xz",
-                tmp_dir_path,
+                dist_dir_path,
                 true,
                 false,
             )
@@ -273,7 +253,7 @@ impl Installable for XtensaRust {
             download_file(
                 self.dist_url.clone(),
                 "rust.tar.xz",
-                tmp_dir_path,
+                dist_dir_path,
                 true,
                 false,
             )
@@ -285,12 +265,9 @@ impl Installable for XtensaRust {
                 .arg("bash")
                 .arg(format!(
                     "{}/rust-nightly-{}/install.sh",
-                    tmp_dir_path, self.host_triple,
+                    dist_dir_path, self.host_triple,
                 ))
-                .arg(format!(
-                    "--destdir={}",
-                    self.toolchain_destination.display()
-                ))
+                .arg(format!("--destdir={}", staged.display()))
                 .arg("--prefix=''")
                 .arg("--without=rust-docs-json-preview,rust-docs")
                 .arg("--disable-ldconfig")
@@ -299,18 +276,14 @@ impl Installable for XtensaRust {
                 .status
                 .success()
             {
-                Self::uninstall(&self.toolchain_destination).await?;
                 return Err(Error::XtensaRust);
             }
 
             info!("Installing 'rust-src' component for Xtensa Rust toolchain");
             if !Command::new("/usr/bin/env")
                 .arg("bash")
-                .arg(format!("{tmp_dir_path}/rust-src-nightly/install.sh"))
-                .arg(format!(
-                    "--destdir={}",
-                    self.toolchain_destination.display()
-                ))
+                .arg(format!("{dist_dir_path}/rust-src-nightly/install.sh"))
+                .arg(format!("--destdir={}", staged.display()))
                 .arg("--prefix=''")
                 .arg("--disable-ldconfig")
                 .stdout(Stdio::null())
@@ -318,22 +291,131 @@ impl Installable for XtensaRust {
                 .status
                 .success()
             {
-                Self::uninstall(&self.toolchain_destination).await?;
                 return Err(Error::XtensaRustSrc);
             }
         }
         // Some platfroms like Windows are available in single bundle rust + src, because install
         // script in dist is not available for the plaform. It's sufficient to extract the toolchain
         #[cfg(windows)]
-        if cfg!(windows) {
+        {
+            let _ = work_dir;
             download_file(
                 self.dist_url.clone(),
                 "rust.zip",
-                &self.toolchain_destination.display().to_string(),
+                &staged.display().to_string(),
                 true,
                 true,
             )
             .await?;
+        }
+
+        // Never replace a working toolchain with an archive that has an unexpected layout.
+        if !rustc_path(staged).is_file() {
+            return Err(Error::XtensaRust);
+        }
+        Ok(())
+    }
+
+    /// Removes the Xtensa Rust toolchain.
+    pub async fn uninstall(toolchain_path: &Path) -> Result<(), Error> {
+        info!("Uninstalling Xtensa Rust toolchain");
+        // Without the marker, a partially removed toolchain can't be reused.
+        VersionMarker::new(toolchain_path.join(RUST_MARKER)).invalidate()?;
+        for entry in read_dir(toolchain_path)? {
+            let entry = entry?;
+            if is_rust_entry(&entry.file_name()) {
+                let entry_path = entry.path();
+                if entry_path.is_dir() {
+                    remove_dir_all(&entry_path)
+                        .await
+                        .map_err(|_| Error::RemoveDirectory(entry_path.display().to_string()))?;
+                } else {
+                    remove_file(&entry_path).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether an entry of the toolchain directory belongs to Xtensa Rust, and not to GCC or LLVM.
+///
+/// GCC archives are downloaded next to the directories on Windows, with names that only
+/// start with the directory name, so partial matches must be excluded too.
+pub(super) fn is_rust_entry(file_name: &OsStr) -> bool {
+    let file_name = file_name.to_string_lossy();
+    ![RISCV_GCC, XTENSA_GCC, CLANG_NAME]
+        .iter()
+        .any(|component| file_name.contains(component))
+}
+
+/// Path of the `rustc` binary of a toolchain.
+fn rustc_path(toolchain_path: &Path) -> PathBuf {
+    toolchain_path
+        .join("bin")
+        .join(format!("rustc{}", env::consts::EXE_SUFFIX))
+}
+
+#[async_trait]
+impl Installable for XtensaRust {
+    async fn install(&self) -> Result<Vec<String>, Error> {
+        let toolchain = &self.toolchain_destination;
+        if self.is_installed() {
+            warn!(
+                "Previous installation of Xtensa Rust {} exists in: '{}'. Reusing this installation",
+                self.version,
+                toolchain.display()
+            );
+            return Ok(vec![]);
+        }
+        if toolchain.join("bin").exists() && !toolchain.join(RUST_MARKER).exists() {
+            warn!(
+                "The Xtensa Rust toolchain in '{}' is incomplete or was installed by an older version of espup, reinstalling it",
+                toolchain.display()
+            );
+        }
+
+        info!("Installing Xtensa Rust {} toolchain", self.version);
+
+        // Work inside the toolchain directory: it's in the same filesystem as the files to
+        // replace, rustup doesn't list it as a toolchain and, unlike `$RUSTUP_HOME/tmp`,
+        // `rustup update` doesn't empty it. If espup is killed, the next successful
+        // installation or `espup uninstall` removes it with the other Rust entries.
+        create_dir_all(toolchain)
+            .map_err(|_| Error::CreateDirectory(toolchain.display().to_string()))?;
+        let work_dir = Builder::new()
+            .prefix(".espup-staging-")
+            .tempdir_in(toolchain)?;
+        let staged = work_dir.path().join("new");
+        self.stage(work_dir.path(), &staged).await?;
+
+        // There must not be any `await` from here on: if another component fails, this task is
+        // cancelled at the next one, which would leave the toolchain half replaced.
+        match swap_toolchain(toolchain, work_dir.path(), &staged, &self.marker_content()) {
+            Ok(()) => {}
+            Err(SwapError::Restored(error)) => {
+                return Err(Error::ReplaceToolchain {
+                    toolchain: toolchain.display().to_string(),
+                    error,
+                });
+            }
+            Err(SwapError::NotRestored {
+                error,
+                restore_error,
+                backup,
+            }) => {
+                // The working directory has the only copy of the previous files.
+                let _ = work_dir.keep();
+                return Err(Error::RestoreToolchain {
+                    toolchain: toolchain.display().to_string(),
+                    error,
+                    restore_error,
+                    backup: backup.display().to_string(),
+                });
+            }
+        }
+        if let Err(err) = work_dir.close() {
+            warn!("Failed to remove the files of the previous toolchain: {err}");
         }
 
         Ok(vec![]) // No exports
@@ -497,12 +579,275 @@ pub async fn check_rust_installation() -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use crate::{
+        error::Error,
+        host_triple::HostTriple,
         logging::initialize_logger,
-        toolchain::rust::{XtensaRust, get_cargo_home, get_rustup_home},
+        toolchain::{
+            Installable,
+            rust::{RUST_MARKER, XtensaRust, get_cargo_home, get_rustup_home, rustc_path},
+        },
     };
     use directories::BaseDirs;
-    use std::env;
+    use std::{
+        collections::HashMap,
+        env, fs,
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        path::Path,
+        str::FromStr,
+    };
     use tempfile::TempDir;
+
+    const RUST_SRC: &str = "lib/rustlib/src/rust/version";
+
+    /// Serves files from a local HTTP server, returning its URL.
+    fn serve(files: HashMap<&'static str, Vec<u8>>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = BufReader::new(stream.unwrap());
+                let mut request = String::new();
+                while stream.read_line(&mut request).unwrap() > 2 {}
+                let path = request.split_whitespace().nth(1).unwrap();
+                let (status, body) = match files.get(path.trim_start_matches('/')) {
+                    Some(body) => ("200 OK", body.as_slice()),
+                    None => ("404 Not Found", [].as_slice()),
+                };
+                let stream = stream.get_mut();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                stream.write_all(body).unwrap();
+            }
+        });
+        url
+    }
+
+    /// Creates a release archive with an `install.sh` that runs `commands` in the destination.
+    #[cfg(unix)]
+    fn archive(directory: &str, commands: &str) -> Vec<u8> {
+        let script = format!(
+            r#"for arg in "$@"; do case "$arg" in --destdir=*) dest="${{arg#--destdir=}}" ;; esac; done
+            mkdir -p "$dest" && cd "$dest" && {commands}"#
+        );
+        let mut header = tar::Header::new_gnu();
+        header.set_size(script.len() as u64);
+        header.set_mode(0o755);
+        let encoder = xz2::write::XzEncoder::new(Vec::new(), 1);
+        let mut archive = tar::Builder::new(encoder);
+        archive
+            .append_data(
+                &mut header,
+                format!("{directory}/install.sh"),
+                script.as_bytes(),
+            )
+            .unwrap();
+        archive.into_inner().unwrap().finish().unwrap()
+    }
+
+    /// Creates an installer for a local release, whose installation fails midway if `broken`.
+    #[cfg(unix)]
+    fn local_release(toolchain: &Path, version: &str, broken: bool) -> XtensaRust {
+        let host = HostTriple::default();
+        let src_commands = if broken {
+            "mkdir -p lib/partial && exit 1".to_string()
+        } else {
+            format!("mkdir -p lib/rustlib/src/rust && printf {version} > {RUST_SRC}")
+        };
+        let url = serve(HashMap::from([
+            (
+                "rust",
+                archive(
+                    &format!("rust-nightly-{host}"),
+                    &format!("mkdir -p bin && printf {version} > bin/rustc"),
+                ),
+            ),
+            ("rust-src", archive("rust-src-nightly", &src_commands)),
+        ]));
+        let mut xtensa_rust = XtensaRust::new(version, &host, toolchain);
+        xtensa_rust.dist_url = format!("{url}/rust");
+        xtensa_rust.src_dist_url = format!("{url}/rust-src");
+        xtensa_rust
+    }
+
+    /// Creates an installer for a local release, whose installation fails midway if `broken`.
+    #[cfg(windows)]
+    fn local_release(toolchain: &Path, version: &str, broken: bool) -> XtensaRust {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let src = if broken { "../unsafe" } else { RUST_SRC };
+        for name in ["bin/rustc.exe", src] {
+            zip.start_file(
+                format!("esp/{name}"),
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.write_all(version.as_bytes()).unwrap();
+        }
+        let url = serve(HashMap::from([(
+            "rust",
+            zip.finish().unwrap().into_inner(),
+        )]));
+        let mut xtensa_rust = XtensaRust::new(version, &HostTriple::X86_64PcWindowsMsvc, toolchain);
+        xtensa_rust.dist_url = format!("{url}/rust");
+        xtensa_rust
+    }
+
+    /// Creates an installer whose downloads fail without contacting a server.
+    fn unreachable_release(toolchain: &Path, version: &str) -> XtensaRust {
+        let mut xtensa_rust = local_release(toolchain, version, false);
+        xtensa_rust.dist_url = "invalid://rust".into();
+        #[cfg(unix)]
+        {
+            xtensa_rust.src_dist_url = "invalid://rust-src".into();
+        }
+        xtensa_rust
+    }
+
+    fn assert_installed(toolchain: &Path, version: &str) {
+        for path in [rustc_path(toolchain), toolchain.join(RUST_SRC)] {
+            assert_eq!(fs::read_to_string(path).unwrap(), version);
+        }
+        assert_no_staging_directories(toolchain);
+    }
+
+    fn assert_no_staging_directories(toolchain: &Path) {
+        for entry in fs::read_dir(toolchain).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            assert!(!name.starts_with(".espup-staging"), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_update_keeps_the_previous_toolchain() {
+        let dir = TempDir::new().unwrap();
+        let toolchain = dir.path().join("esp");
+        // Installed by an older version of espup, which doesn't create the marker.
+        fs::create_dir_all(toolchain.join("bin")).unwrap();
+        fs::create_dir_all(toolchain.join(RUST_SRC).parent().unwrap()).unwrap();
+        fs::write(rustc_path(&toolchain), "1.90.0.0").unwrap();
+        fs::write(toolchain.join(RUST_SRC), "1.90.0.0").unwrap();
+        fs::create_dir_all(toolchain.join("xtensa-esp-elf")).unwrap();
+
+        for broken in [
+            unreachable_release(&toolchain, "1.91.0.0"),
+            local_release(&toolchain, "1.91.0.0", true),
+        ] {
+            assert!(broken.install().await.is_err());
+            assert_installed(&toolchain, "1.90.0.0");
+            assert!(!toolchain.join("lib/partial").exists());
+            assert!(toolchain.join("xtensa-esp-elf").is_dir());
+        }
+    }
+
+    #[tokio::test]
+    async fn only_complete_installations_are_reused() {
+        let dir = TempDir::new().unwrap();
+        let toolchain = dir.path().join("esp");
+
+        let old = local_release(&toolchain, "1.90.0.0", false);
+        assert!(!old.is_installed());
+        old.install().await.unwrap();
+        assert_installed(&toolchain, "1.90.0.0");
+        assert!(old.is_installed());
+
+        // Reusing doesn't download anything, nor run the fake `rustc`.
+        unreachable_release(&toolchain, "1.90.0.0")
+            .install()
+            .await
+            .unwrap();
+
+        // A failed update doesn't invalidate the installed version.
+        let failed = local_release(&toolchain, "1.91.0.0", true);
+        assert!(failed.install().await.is_err());
+        assert!(!failed.is_installed());
+        assert!(old.is_installed());
+
+        let new = local_release(&toolchain, "1.91.0.0", false);
+        new.install().await.unwrap();
+        assert_installed(&toolchain, "1.91.0.0");
+        assert!(new.is_installed());
+        assert!(!old.is_installed());
+
+        // The same version for another host is not the same installation.
+        let mut other_host = new.clone();
+        other_host.host_triple = "other".into();
+        assert!(!other_host.is_installed());
+
+        // The marker isn't enough if `rustc` is gone.
+        fs::remove_file(rustc_path(&toolchain)).unwrap();
+        assert!(!new.is_installed());
+        new.install().await.unwrap();
+        assert!(new.is_installed());
+
+        // Without the marker, the installation may be incomplete.
+        fs::remove_file(toolchain.join(RUST_MARKER)).unwrap();
+        fs::remove_file(toolchain.join(RUST_SRC)).unwrap();
+        assert!(!new.is_installed());
+        new.install().await.unwrap();
+        assert_installed(&toolchain, "1.91.0.0");
+    }
+
+    #[tokio::test]
+    async fn uninstall_ignores_component_names_in_the_toolchain_path() {
+        let dir = TempDir::new().unwrap();
+        let toolchain = dir.path().join("my-xtensa-esp-elf");
+        for name in ["bin", "lib", "xtensa-esp-elf", "xtensa-esp32-elf-clang"] {
+            fs::create_dir_all(toolchain.join(name)).unwrap();
+        }
+        fs::write(toolchain.join(RUST_MARKER), "").unwrap();
+
+        XtensaRust::uninstall(&toolchain).await.unwrap();
+
+        let mut names = fs::read_dir(&toolchain)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(names, ["xtensa-esp-elf", "xtensa-esp32-elf-clang"]);
+    }
+
+    #[test]
+    fn unsupported_hosts_are_limited_to_their_last_release() {
+        for (host, last_version, newer_versions) in [
+            (
+                "x86_64-apple-darwin",
+                "1.90.0.0",
+                ["1.90.0.1", "1.91.1.0", "1.100.0.0", "2.0.0.0"],
+            ),
+            (
+                "x86_64-pc-windows-gnu",
+                "1.87.0.0",
+                ["1.87.0.1", "1.88.0.0", "1.100.0.0", "2.0.0.0"],
+            ),
+        ] {
+            let host_triple = HostTriple::from_str(host).unwrap();
+            for version in ["1.9.0.0", "1.82.0.3", last_version] {
+                XtensaRust::check_host_support(version, &host_triple).unwrap();
+            }
+            for version in newer_versions {
+                let error = XtensaRust::check_host_support(version, &host_triple).unwrap_err();
+                assert!(matches!(error, Error::UnsupportedHostVersion { .. }));
+                let message = error.to_string();
+                for expected in [host, version, &format!("-v {last_version}")] {
+                    assert!(message.contains(expected), "{message}");
+                }
+            }
+        }
+        for host in [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+            "aarch64-apple-darwin",
+        ] {
+            let host_triple = HostTriple::from_str(host).unwrap();
+            XtensaRust::check_host_support("1.100.0.0", &host_triple).unwrap();
+        }
+    }
 
     #[test]
     fn test_xtensa_rust_parse_version() {
