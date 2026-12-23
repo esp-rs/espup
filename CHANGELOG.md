@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fix `install` and `update` failing when the GitHub API rate limit is exhausted by resolving the latest Xtensa Rust version without the GitHub API (#617)
 - Fix `install` emptying an existing export file, and asking to source it, when there is nothing to export, such as for RISC-V only targets (#622)
 - Fix `uninstall` removing `~/.espup/esp-clang` when it points to another toolchain (#622)
+- Fix `install` and `update` replacing a `~/.espup/esp-clang` link that works and points to another toolchain (#622)
 
 ### Changed
 

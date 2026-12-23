@@ -359,6 +359,47 @@ impl Llvm {
     }
 }
 
+/// Points the `esp-clang` link of `espup_dir` to `lib_path`, which is in `toolchain_path`.
+///
+/// `espup_dir` is shared by all the toolchains, so a link that works is only replaced if it
+/// points into `toolchain_path`. Anything that isn't a link is kept.
+#[cfg(unix)]
+fn update_clang_link(
+    espup_dir: &Path,
+    toolchain_path: &Path,
+    lib_path: &Path,
+) -> Result<(), Error> {
+    create_dir_all(espup_dir)
+        .map_err(|_| Error::CreateDirectory(espup_dir.display().to_string()))?;
+    let link = espup_dir.join("esp-clang");
+    // Doesn't follow the link, so dangling links are found too.
+    if let Ok(metadata) = link.symlink_metadata() {
+        if !metadata.is_symlink() {
+            warn!("Keeping '{}', which is not a symlink", link.display());
+            return Ok(());
+        }
+        let target = resolve_existing(&link);
+        if target.is_dir() && !target.starts_with(resolve_existing(toolchain_path)) {
+            info!(
+                "Keeping '{}', which points to another toolchain: '{}'. To use this one, run: ln -sfn '{}' '{}'",
+                link.display(),
+                target.display(),
+                lib_path.display(),
+                link.display()
+            );
+            return Ok(());
+        }
+        fs::remove_file(&link)?;
+    }
+    info!(
+        "Creating symlink between '{}' and '{}'",
+        lib_path.display(),
+        link.display()
+    );
+    symlink(lib_path, link)?;
+    Ok(())
+}
+
 /// Removes the `esp-clang` link of `espup_dir` if it points into `toolchain_path`, and then
 /// `espup_dir` if it is empty.
 ///
@@ -419,6 +460,55 @@ mod tests {
         fs::create_dir(&espup_dir).unwrap();
         symlink(target, &link).unwrap();
         (espup_dir, link)
+    }
+
+    #[test]
+    fn missing_and_dangling_clang_links_are_created() {
+        let root = tempfile::tempdir().unwrap();
+        let (toolchain, lib) = create_toolchain(root.path(), "esp");
+        let espup_dir = root.path().join(".espup");
+        let link = espup_dir.join("esp-clang");
+        update_clang_link(&espup_dir, &toolchain, &lib).unwrap();
+        assert_eq!(fs::read_link(&link).unwrap(), lib);
+
+        let (removed, _) = create_toolchain(root.path(), "removed");
+        fs::remove_file(&link).unwrap();
+        symlink(removed.join("lib"), &link).unwrap();
+        fs::remove_dir_all(removed).unwrap();
+        update_clang_link(&espup_dir, &toolchain, &lib).unwrap();
+        assert_eq!(fs::read_link(&link).unwrap(), lib);
+    }
+
+    #[test]
+    fn clang_link_is_only_replaced_by_its_own_toolchain() {
+        // `esp` is a string prefix of `esp-test`, but not its parent directory.
+        for (linked, installed) in [("esp", "esp-test"), ("esp-test", "esp")] {
+            let root = tempfile::tempdir().unwrap();
+            let (linked, old) = create_toolchain(root.path(), linked);
+            let (installed, other) = create_toolchain(root.path(), installed);
+            let (espup_dir, link) = create_link(root.path(), &old);
+            update_clang_link(&espup_dir, &installed, &other).unwrap();
+            assert_eq!(fs::read_link(&link).unwrap(), old);
+
+            let new = linked.join(CLANG_NAME).join("new/esp-clang/lib");
+            fs::create_dir_all(&new).unwrap();
+            // The same toolchain can be reached through another path.
+            let alias = root.path().join("alias");
+            symlink(&linked, &alias).unwrap();
+            update_clang_link(&espup_dir, &alias, &new).unwrap();
+            assert_eq!(fs::read_link(&link).unwrap(), new);
+        }
+    }
+
+    #[test]
+    fn install_does_not_replace_a_clang_path_that_is_not_a_link() {
+        let root = tempfile::tempdir().unwrap();
+        let (toolchain, lib) = create_toolchain(root.path(), "esp");
+        let espup_dir = root.path().join(".espup");
+        let other = espup_dir.join("esp-clang/other");
+        fs::create_dir_all(&other).unwrap();
+        update_clang_link(&espup_dir, &toolchain, &lib).unwrap();
+        assert!(other.is_dir());
     }
 
     #[test]
@@ -629,24 +719,9 @@ impl Installable for Llvm {
         if cfg!(unix) {
             exports.push(format!("export LIBCLANG_PATH=\"{}\"", self.get_lib_path()));
             let espup_dir = BaseDirs::new().unwrap().home_dir().join(".espup");
-
-            if !espup_dir.exists() {
-                create_dir_all(espup_dir.display().to_string())
-                    .map_err(|_| Error::CreateDirectory(espup_dir.display().to_string()))?;
-            }
-            let llvm_symlink_path = espup_dir.join("esp-clang");
-            // `exists()` follows the link, so a dangling symlink would be kept.
-            if llvm_symlink_path.symlink_metadata().is_ok() {
-                remove_dir_all(&llvm_symlink_path)
-                    .await
-                    .map_err(|_| Error::RemoveDirectory(llvm_symlink_path.display().to_string()))?;
-            }
-            info!(
-                "Creating symlink between '{}' and '{}'",
-                self.get_lib_path(),
-                llvm_symlink_path.display()
-            );
-            symlink(self.get_lib_path(), llvm_symlink_path)?;
+            // The versions of a toolchain are in `<toolchain>/<CLANG_NAME>`.
+            let toolchain_path = self.path.ancestors().nth(2).unwrap_or(&self.path);
+            update_clang_link(&espup_dir, toolchain_path, Path::new(&self.get_lib_path()))?;
         }
 
         if self.extended {
