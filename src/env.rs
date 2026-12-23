@@ -164,7 +164,14 @@ pub fn get_export_file(export_file: Option<PathBuf>) -> Result<PathBuf, Error> {
 }
 
 /// Creates the export file with the necessary environment variables.
+///
+/// Without `exports`, an existing file is kept, as it may belong to another installation. A
+/// missing file is still created, because scripts may source it unconditionally.
 pub fn create_export_file(export_file: &PathBuf, exports: &[String]) -> Result<(), Error> {
+    if exports.is_empty() && export_file.is_file() {
+        debug!("Nothing to export, keeping the existing export file");
+        return Ok(());
+    }
     debug!("Creating export file");
     let mut file = File::create(export_file)?;
     for e in exports.iter() {
@@ -294,19 +301,33 @@ pub fn print_post_install_msg(export_file: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+/// Message for installations that don't need any environment variable.
+pub(crate) fn no_exports_msg(export_file: &Path) -> String {
+    let mut msg =
+        "\n\tNo environment variables need to be set up for this installation".to_string();
+    if export_file.metadata().is_ok_and(|file| file.len() > 0) {
+        msg.push_str(&format!(
+            "\n\tThe existing file '{}' was not modified",
+            export_file.display()
+        ));
+    }
+    msg
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{
         env::{
             DEFAULT_EXPORT_FILE, PathType, append_path_separator, create_export_file,
-            get_export_file, path_type_to_write, persist_windows_env, strip_path_separator,
+            get_export_file, no_exports_msg, path_type_to_write, persist_windows_env,
+            strip_path_separator,
         },
         error::Error,
     };
     use directories::BaseDirs;
     use std::{
         env::current_dir,
-        fs::{create_dir_all, read_to_string},
+        fs::{create_dir_all, read_to_string, write},
         path::PathBuf,
     };
     use tempfile::TempDir;
@@ -469,6 +490,36 @@ mod tests {
             "export VAR2=value2".to_string(),
         ];
         assert!(create_export_file(&export_file, &exports).is_err());
+    }
+
+    #[test]
+    fn empty_exports_keep_an_existing_export_file() {
+        let temp_dir = TempDir::new().unwrap();
+        let export_file = temp_dir.path().join("export.sh");
+        write(&export_file, "export VAR1=value1\n").unwrap();
+
+        create_export_file(&export_file, &[]).unwrap();
+        assert_eq!(
+            read_to_string(&export_file).unwrap(),
+            "export VAR1=value1\n"
+        );
+        assert!(no_exports_msg(&export_file).contains("was not modified"));
+
+        create_export_file(&export_file, &["export VAR2=value2".to_string()]).unwrap();
+        assert_eq!(
+            read_to_string(&export_file).unwrap(),
+            "export VAR2=value2\n"
+        );
+    }
+
+    #[test]
+    fn empty_exports_create_a_missing_export_file() {
+        let temp_dir = TempDir::new().unwrap();
+        let export_file = temp_dir.path().join("export.sh");
+
+        create_export_file(&export_file, &[]).unwrap();
+        assert_eq!(read_to_string(&export_file).unwrap(), "");
+        assert!(!no_exports_msg(&export_file).contains("export.sh"));
     }
 }
 
