@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use flate2::bufread::GzDecoder;
 use log::{debug, info, warn};
 use miette::Result;
-use reqwest::{StatusCode, blocking::Client, header};
+use reqwest::{StatusCode, blocking::Client, header, redirect::Policy};
 use retry::{OperationResult, delay::Fixed, retry};
 use std::{
     env,
@@ -26,6 +26,7 @@ use std::{
     io::{BufReader, Write, copy},
     path::{Path, PathBuf},
     sync::atomic::{self, AtomicBool, AtomicUsize},
+    time::Duration,
 };
 use tar::Archive;
 use tokio::{fs::remove_dir_all, task::JoinSet};
@@ -104,8 +105,8 @@ fn build_proxy_blocking_client() -> Result<Client, Error> {
 }
 
 /// Build a reqwest client with proxy if env var is set
-fn build_proxy_async_client() -> Result<reqwest::Client, Error> {
-    let mut builder = reqwest::Client::builder();
+fn build_proxy_async_client(redirect: Policy) -> Result<reqwest::Client, Error> {
+    let mut builder = reqwest::Client::builder().redirect(redirect);
     if disable_http_timeouts() {
         debug!("HTTP timeouts disabled; async client already uses no timeout by default");
     }
@@ -147,7 +148,7 @@ async fn download_file_with_resume(
 ) -> Result<(), Error> {
     const MAX_DOWNLOAD_RETRIES: usize = 10;
 
-    let client = build_proxy_async_client()?;
+    let client = build_proxy_async_client(Policy::default())?;
     let mut downloaded = destination
         .metadata()
         .map(|metadata| metadata.len())
@@ -635,6 +636,67 @@ pub fn github_query(url: &str) -> Result<serde_json::Value, Error> {
     .map_err(|err| err.error)
 }
 
+/// Returns the tag of the latest release of a GitHub `owner/name` repository.
+///
+/// GitHub redirects `https://github.com/<repository>/releases/latest` to the
+/// latest release page. Unlike the GitHub API, this request doesn't count
+/// against the API rate limit, which unauthenticated clients sharing an IP
+/// address can exhaust.
+pub async fn github_latest_release_tag(repository: &str) -> Result<String, Error> {
+    let url = format!("https://github.com/{repository}/releases/latest");
+    debug!("Resolving latest release from '{url}'");
+    let client = build_proxy_async_client(Policy::none())?;
+
+    // Only retry transient failures, like in `github_query`.
+    let response = Retry::spawn(FixedInterval::from_millis(100).take(5), || async {
+        let mut request = client.get(&url);
+        // Unlike the blocking client, the async client has no default timeout.
+        if !disable_http_timeouts() {
+            request = request.timeout(Duration::from_secs(30));
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|err| RetryError::transient(Error::from(err)))?;
+        let status = response.status();
+        if status.is_server_error() {
+            return Err(RetryError::transient(Error::HttpError(format!(
+                "'{url}' returned status code: {status}"
+            ))));
+        }
+        Ok(response)
+    })
+    .await?;
+
+    let status = response.status();
+    if !status.is_redirection() {
+        return Err(Error::HttpError(format!(
+            "Expected '{url}' to redirect to the latest release, got status code: {status}"
+        )));
+    }
+    let location = response
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|location| location.to_str().ok())
+        .ok_or_else(|| {
+            Error::HttpError(format!("'{url}' redirect has no valid `Location` header"))
+        })?;
+    release_tag_from_location(repository, location)
+}
+
+/// Extracts the tag from a `https://github.com/<repository>/releases/tag/<tag>` URL.
+fn release_tag_from_location(repository: &str, location: &str) -> Result<String, Error> {
+    location
+        .strip_prefix(&format!("https://github.com/{repository}/releases/tag/"))
+        .filter(|tag| !tag.is_empty() && !tag.contains('/'))
+        .map(str::to_string)
+        .ok_or_else(|| {
+            Error::HttpError(format!(
+                "Unexpected redirect for the latest '{repository}' release: '{location}'"
+            ))
+        })
+}
+
 /// Checks if the directory exists and deletes it if it does.
 pub async fn remove_dir(path: &Path) -> Result<()> {
     if path.exists() {
@@ -672,6 +734,35 @@ mod tests {
 
         fn name(&self) -> String {
             "test installer".into()
+        }
+    }
+
+    #[test]
+    fn release_tag_is_extracted_from_the_latest_release_redirect() {
+        let repository = "esp-rs/rust-build";
+        assert_eq!(
+            release_tag_from_location(
+                repository,
+                "https://github.com/esp-rs/rust-build/releases/tag/v1.100.0.0"
+            )
+            .unwrap(),
+            "v1.100.0.0"
+        );
+        for location in [
+            // Repositories without releases redirect to the release list.
+            "https://github.com/esp-rs/rust-build/releases",
+            "https://github.com/esp-rs/rust-build/releases/tag/",
+            "https://github.com/esp-rs/rust-build/releases/tag/v1.100.0.0/extra",
+            "https://github.com/other/repo/releases/tag/v1.100.0.0",
+            "/esp-rs/rust-build/releases/tag/v1.100.0.0",
+        ] {
+            assert!(
+                matches!(
+                    release_tag_from_location(repository, location),
+                    Err(Error::HttpError(_))
+                ),
+                "{location}"
+            );
         }
     }
 

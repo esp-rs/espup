@@ -6,7 +6,7 @@ use crate::{
     toolchain::{
         Installable, download_file,
         gcc::{RISCV_GCC, XTENSA_GCC},
-        github_query,
+        github_latest_release_tag, github_query,
         llvm::CLANG_NAME,
     },
 };
@@ -33,9 +33,10 @@ use tokio::fs::{remove_dir_all, remove_file};
 const DEFAULT_XTENSA_RUST_REPOSITORY: &str =
     "https://github.com/esp-rs/rust-build/releases/download";
 
+/// Xtensa Rust Toolchain GitHub repository
+const XTENSA_RUST_GITHUB_REPOSITORY: &str = "esp-rs/rust-build";
+
 /// Xtensa Rust Toolchain API URL
-const XTENSA_RUST_LATEST_API_URL: &str =
-    "https://api.github.com/repos/esp-rs/rust-build/releases/latest";
 const XTENSA_RUST_API_URL: &str =
     "https://api.github.com/repos/esp-rs/rust-build/releases?page=1&per_page=100";
 
@@ -74,24 +75,8 @@ pub struct XtensaRust {
 impl XtensaRust {
     /// Get the latest version of Xtensa Rust toolchain.
     pub async fn get_latest_version() -> Result<String, Error> {
-        debug!("Querying latest Xtensa Rust version from GitHub API");
-
-        // First, handle the spawn_blocking result
-        let query_result = tokio::task::spawn_blocking(|| github_query(XTENSA_RUST_LATEST_API_URL))
-            .await
-            .map_err(|e| {
-                Error::GithubConnectivityError(format!("Failed to query GitHub API: {e}"))
-            })?;
-
-        // Then handle the github_query result
-        let json = query_result?;
-
-        if !json.is_object() || !json["tag_name"].is_string() {
-            return Err(Error::SerializeJson);
-        }
-
-        let mut version = json["tag_name"].to_string();
-        version.retain(|c| c != 'v' && c != '"');
+        let tag = github_latest_release_tag(XTENSA_RUST_GITHUB_REPOSITORY).await?;
+        let version = tag.strip_prefix('v').unwrap_or(&tag).to_string();
 
         if !Regex::new(RE_EXTENDED_SEMANTIC_VERSION)
             .unwrap()
