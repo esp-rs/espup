@@ -26,6 +26,7 @@ use std::{
     io::{BufReader, Write, copy},
     path::{Path, PathBuf},
     sync::atomic::{self, AtomicBool, AtomicUsize},
+    time::Duration,
 };
 use tar::Archive;
 use tokio::{fs::remove_dir_all, task::JoinSet};
@@ -648,8 +649,12 @@ pub async fn github_latest_release_tag(repository: &str) -> Result<String, Error
 
     // Only retry transient failures, like in `github_query`.
     let response = Retry::spawn(FixedInterval::from_millis(100).take(5), || async {
-        let response = client
-            .get(&url)
+        let mut request = client.get(&url);
+        // Unlike the blocking client, the async client has no default timeout.
+        if !disable_http_timeouts() {
+            request = request.timeout(Duration::from_secs(30));
+        }
+        let response = request
             .send()
             .await
             .map_err(|err| RetryError::transient(Error::from(err)))?;
