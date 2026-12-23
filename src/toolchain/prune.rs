@@ -104,11 +104,11 @@ fn remove_version(path: &Path) -> bool {
 /// Explains how to stop using the removed versions.
 pub(super) fn print_removed_versions_msg(export_file: &Path) {
     println!(
-        "\n\tOld GCC or LLVM versions were removed. Terminals that were already open need to run: '. {}'",
+        "\n\tOld GCC or LLVM versions were removed. Terminals that were already open need to run: '. \"{}\"'",
         export_file.display()
     );
     println!(
-        "\tIf you copied the content of that file to your shell profile, replace the copied lines with: '. {}'",
+        "\tIf you copied the content of that file to your shell profile, replace the copied lines with: '. \"{}\"'",
         export_file.display()
     );
 }
