@@ -11,9 +11,22 @@ pub mod logging {
 
     use crate::toolchain::PROCESS_BARS;
 
-    /// Initializes the logger
+    /// Initializes the logger, `log_level` is only used if `RUST_LOG` is not set
     pub fn initialize_logger(log_level: &str) {
-        let logger = Builder::from_env(Env::default().default_filter_or(log_level))
+        initialize(Builder::from_env(
+            Env::default().default_filter_or(log_level),
+        ));
+    }
+
+    /// Initializes the logger with `log_level`, ignoring `RUST_LOG`
+    pub fn initialize_logger_ignoring_env(log_level: &str) {
+        let mut builder = Builder::new();
+        builder.parse_filters(log_level);
+        initialize(builder);
+    }
+
+    fn initialize(mut builder: Builder) {
+        let logger = builder
             .format(|buf, record| {
                 use std::io::Write;
                 writeln!(

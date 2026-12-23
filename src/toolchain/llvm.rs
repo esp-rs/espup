@@ -8,14 +8,13 @@ use crate::{
 use crate::{
     error::Error,
     host_triple::HostTriple,
-    toolchain::{Installable, download_file, rust::RE_EXTENDED_SEMANTIC_VERSION},
+    toolchain::{Installable, download_file, rust::parse_extended_version},
 };
 use async_trait::async_trait;
 #[cfg(unix)]
 use directories::BaseDirs;
 use log::{info, warn};
 use miette::Result;
-use regex::Regex;
 #[cfg(windows)]
 use std::env;
 #[cfg(unix)]
@@ -143,16 +142,8 @@ impl Llvm {
         extended: bool,
         xtensa_rust_version: &str,
     ) -> Result<Self, Error> {
-        let re_extended: Regex = Regex::new(RE_EXTENDED_SEMANTIC_VERSION).unwrap();
-        let (major, minor, patch, subpatch) = match re_extended.captures(xtensa_rust_version) {
-            Some(version) => (
-                version.get(1).unwrap().as_str().parse::<u8>().unwrap(),
-                version.get(2).unwrap().as_str().parse::<u8>().unwrap(),
-                version.get(3).unwrap().as_str().parse::<u8>().unwrap(),
-                version.get(4).unwrap().as_str().parse::<u8>().unwrap(),
-            ),
-            None => return Err(Error::InvalidVersion(xtensa_rust_version.to_string())),
-        };
+        let (major, minor, patch, subpatch) = parse_extended_version(xtensa_rust_version)
+            .ok_or_else(|| Error::InvalidVersion(xtensa_rust_version.to_string()))?;
 
         // Use LLVM 15 for versions 1.69.0.0 and below and LLVM 16 for versions 1.77.0 and bellow
         let version = if (major == 1 && minor == 69 && patch == 0 && subpatch == 0)

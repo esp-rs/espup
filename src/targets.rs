@@ -43,25 +43,27 @@ impl Target {
     }
 }
 
-/// Returns a vector of Chips from a comma or space separated string.
+/// Returns a set of Chips from a comma or space separated string.
+///
+/// Commas can be surrounded by whitespace, and `all` selects every target.
 pub fn parse_targets(targets_str: &str) -> Result<HashSet<Target>, Error> {
     debug!("Parsing targets: {targets_str}");
 
     let targets_str = targets_str.to_lowercase();
-    let targets_str = targets_str.trim();
 
-    let targets: HashSet<Target> = if targets_str.contains("all") {
-        Target::iter().collect()
-    } else {
-        let mut targets = HashSet::new();
-        for target in targets_str.split([',', ' ']) {
+    let mut targets = HashSet::new();
+    for target in targets_str
+        .split(',')
+        .flat_map(|items| items.trim().split(' '))
+    {
+        if target == "all" {
+            targets.extend(Target::iter());
+        } else {
             targets.insert(
                 Target::from_str(target).map_err(|_| Error::UnsupportedTarget(target.into()))?,
             );
         }
-
-        targets
-    };
+    }
 
     debug!("Parsed targets: {targets:?}");
     Ok(targets)
@@ -86,6 +88,16 @@ mod tests {
                 "esp32s3,esp32,esp32c3",
                 vec![Target::ESP32S3, Target::ESP32, Target::ESP32C3],
             ),
+            ("esp32, esp32s3", vec![Target::ESP32, Target::ESP32S3]),
+            (
+                " esp32 ,\tesp32s3  ,  esp32c3 esp32c6 ",
+                vec![
+                    Target::ESP32,
+                    Target::ESP32S3,
+                    Target::ESP32C3,
+                    Target::ESP32C6,
+                ],
+            ),
         ] {
             assert_eq!(
                 parse_targets(input).unwrap(),
@@ -94,14 +106,27 @@ mod tests {
         }
 
         let all_targets: HashSet<Target> = Target::iter().collect();
-        assert_eq!(parse_targets("all").unwrap(), all_targets);
-        assert_eq!(parse_targets("ALL").unwrap(), all_targets);
+        for input in ["all", "ALL", "esp32,all", "all, esp32", "esp32 all"] {
+            assert_eq!(parse_targets(input).unwrap(), all_targets, "{input:?}");
+        }
         assert_eq!(
             parse_targets("esp32,esp32").unwrap(),
             [Target::ESP32].into_iter().collect()
         );
 
-        for input in ["", "esp32,", "esp32  esp32s2", "unknown"] {
+        for input in [
+            "",
+            "esp32,",
+            "esp32, ",
+            ",esp32",
+            "esp32, ,esp32s2",
+            "esp32  esp32s2",
+            "unknown",
+            "small",
+            "allesp32",
+            "all,",
+            "all,unknown",
+        ] {
             assert!(
                 matches!(parse_targets(input), Err(Error::UnsupportedTarget(_))),
                 "{input:?}"
