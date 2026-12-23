@@ -3,7 +3,7 @@
 #[cfg(windows)]
 use crate::{
     env::{
-        append_path_separator, delete_env_variable, get_windows_path_var, set_env_variable,
+        append_path_separator, delete_env_variable_in, get_windows_path_var, set_env_variable,
         strip_path_separator,
     },
     toolchain::version_marker::VersionMarker,
@@ -43,6 +43,10 @@ const DEFAULT_LLVM_21_VERSION: &str = "esp-21.1.3_20260408";
 const DEFAULT_LLVM_22_VERSION: &str = "esp-22.1.4_20260825";
 
 pub const CLANG_NAME: &str = "xtensa-esp32-elf-clang";
+
+/// Default of the `--name` option.
+#[cfg(unix)]
+const DEFAULT_TOOLCHAIN_NAME: &str = "esp";
 
 #[derive(Debug, Clone, Default)]
 pub struct Llvm {
@@ -139,6 +143,43 @@ impl Llvm {
                 .replace('/', "\\"),
             false => format!("{}/esp-clang/bin/clang", self.path.to_str().unwrap()),
         }
+    }
+
+    /// Gets the lines of the export file for this installation.
+    fn exports(&self) -> Vec<String> {
+        let mut exports = if cfg!(windows) {
+            vec![
+                format!(
+                    "$Env:LIBCLANG_PATH = \"{}\\libclang.dll\"",
+                    self.get_lib_path()
+                ),
+                format!("$Env:PATH = \"{};\" + $Env:PATH", self.get_lib_path()),
+            ]
+        } else {
+            vec![format!("export LIBCLANG_PATH=\"{}\"", self.get_lib_path())]
+        };
+        if self.extended {
+            exports.push(if cfg!(windows) {
+                format!("$Env:CLANG_PATH = \"{}\"", self.get_bin_path())
+            } else {
+                format!("export CLANG_PATH=\"{}\"", self.get_bin_path())
+            });
+        }
+        exports
+    }
+
+    /// Gets the lines of the export file for the files that exist in `path`, an installation
+    /// directory.
+    pub(super) fn existing_exports(path: PathBuf) -> Vec<String> {
+        let mut llvm = Self {
+            path,
+            ..Default::default()
+        };
+        if !Path::new(&llvm.get_lib_path()).is_dir() {
+            return vec![];
+        }
+        llvm.extended = Path::new(&llvm.get_bin_path()).is_file();
+        llvm.exports()
     }
 
     /// Create a new instance with default values and proper toolchain version.
@@ -351,8 +392,8 @@ impl Llvm {
                     "",
                 );
                 set_env_variable("PATH", strip_path_separator(&updated_path))?;
-                delete_env_variable("LIBCLANG_PATH")?;
-                delete_env_variable("CLANG_PATH")?;
+                delete_env_variable_in("LIBCLANG_PATH", toolchain_path)?;
+                delete_env_variable_in("CLANG_PATH", toolchain_path)?;
             }
             remove_dir_all(&llvm_path)
                 .await
@@ -403,8 +444,46 @@ fn update_clang_link(
     Ok(())
 }
 
-/// Removes the `esp-clang` link of `espup_dir` if it points into `toolchain_path`, and then
-/// `espup_dir` if it is empty.
+/// Finds the LLVM of another toolchain next to `toolchain_path`, returning the path of the
+/// toolchain and of the libraries.
+///
+/// Prefers the default toolchain, then the first one by name, and its newest complete version.
+#[cfg(unix)]
+fn find_other_clang(toolchain_path: &Path) -> Option<(PathBuf, PathBuf)> {
+    let uninstalled = resolve_existing(toolchain_path);
+    let mut toolchains: Vec<PathBuf> = fs::read_dir(toolchain_path.parent()?)
+        .ok()?
+        .flatten()
+        // Doesn't follow symlinks, which are how rustup links custom toolchains.
+        .filter(|entry| entry.file_type().is_ok_and(|file_type| file_type.is_dir()))
+        .map(|entry| entry.path())
+        .collect();
+    toolchains.sort_by_key(|path| (!path.ends_with(DEFAULT_TOOLCHAIN_NAME), path.clone()));
+    toolchains.into_iter().find_map(|toolchain| {
+        let lib_path = fs::read_dir(toolchain.join(CLANG_NAME))
+            .ok()?
+            .flatten()
+            .filter_map(|entry| Some((version_numbers(entry.file_name().to_str()?)?, entry.path())))
+            .filter(|(_, path)| path.join(".espup-installed").is_file())
+            .map(|(version, path)| (version, path.join("esp-clang/lib")))
+            .filter(|(_, lib)| lib.is_dir() && !resolve_existing(lib).starts_with(&uninstalled))
+            .max()?
+            .1;
+        Some((toolchain, lib_path))
+    })
+}
+
+/// Returns the numbers of a version directory, such as `esp-20.1.1_20250829`, to compare them.
+#[cfg(unix)]
+fn version_numbers(name: &str) -> Option<Vec<u32>> {
+    name.strip_prefix("esp-")?
+        .split(['.', '_', '-'])
+        .map(|number| number.parse().ok())
+        .collect()
+}
+
+/// Points the `esp-clang` link of `espup_dir` to another toolchain if it points into
+/// `toolchain_path`. If there is none, removes the link, and then `espup_dir` if it is empty.
 ///
 /// `espup_dir` is shared by all the toolchains, so anything else in it is kept.
 #[cfg(unix)]
@@ -423,6 +502,17 @@ fn remove_clang_link(espup_dir: &Path, toolchain_path: &Path) -> Result<(), Erro
         }
         debug!("Removing '{}'", link.display());
         fs::remove_file(&link)?;
+        if let Some((toolchain, lib_path)) = find_other_clang(toolchain_path) {
+            info!(
+                "'{}' pointed to this toolchain, switching it to '{}'",
+                link.display(),
+                toolchain.display()
+            );
+            match update_clang_link(espup_dir, &toolchain, &lib_path) {
+                Ok(()) => return Ok(()),
+                Err(err) => warn!("Failed to switch '{}': {err}", link.display()),
+            }
+        }
     }
     // Only succeeds if the directory is empty. A leftover directory is harmless.
     if let Err(err) = fs::remove_dir(espup_dir) {
@@ -549,6 +639,62 @@ mod tests {
         }
     }
 
+    /// Creates a complete LLVM `version` in `toolchains/<name>`, and returns its libraries.
+    fn create_llvm(root: &Path, name: &str, version: &str) -> PathBuf {
+        let path = root.join("toolchains").join(name).join(CLANG_NAME);
+        let lib = path.join(version).join("esp-clang/lib");
+        fs::create_dir_all(&lib).unwrap();
+        File::create(path.join(version).join(".espup-installed")).unwrap();
+        lib
+    }
+
+    #[test]
+    fn own_clang_link_is_switched_to_the_preferred_toolchain() {
+        let root = tempfile::tempdir().unwrap();
+        let old = create_llvm(root.path(), "b", "esp-20.1.1_20250829");
+        let (espup_dir, link) = create_link(root.path(), &old);
+        create_llvm(root.path(), "b", "esp-22.1.4_20260825");
+        let default = create_llvm(root.path(), "esp", "esp-19.1.2_20250225");
+        create_llvm(root.path(), "a", "esp-9.0.0_20200101");
+        create_llvm(root.path(), "a", "esp-16.0.4-20231113");
+        let newest = create_llvm(root.path(), "a", "esp-20.1.1_20250829");
+        create_llvm(root.path(), "a", "esp-99.1.1_20250829.bak");
+
+        for (uninstalled, expected) in [("b", &default), ("esp", &newest)] {
+            let toolchain = root.path().join("toolchains").join(uninstalled);
+            remove_clang_link(&espup_dir, &toolchain).unwrap();
+            assert_eq!(&fs::read_link(&link).unwrap(), expected);
+            fs::remove_dir_all(toolchain).unwrap();
+        }
+        remove_clang_link(&espup_dir, &root.path().join("toolchains/a")).unwrap();
+        assert!(!espup_dir.exists());
+    }
+
+    #[test]
+    fn own_clang_link_is_not_switched_to_incomplete_or_linked_toolchains() {
+        let root = tempfile::tempdir().unwrap();
+        let toolchains = root.path().join("toolchains");
+        let lib = create_llvm(root.path(), "esp", "esp-20.1.1_20250829");
+        let (espup_dir, _) = create_link(root.path(), &lib);
+
+        create_toolchain(root.path(), "no-marker");
+        let no_lib = create_llvm(root.path(), "no-lib", "esp-20.1.1_20250829");
+        fs::remove_dir(no_lib).unwrap();
+        fs::create_dir(toolchains.join("no-llvm")).unwrap();
+        fs::write(toolchains.join("file"), "").unwrap();
+        // These lead to the uninstalled toolchain.
+        symlink(toolchains.join("esp"), toolchains.join("alias")).unwrap();
+        fs::create_dir(toolchains.join("alias-llvm")).unwrap();
+        symlink(
+            toolchains.join("esp").join(CLANG_NAME),
+            toolchains.join("alias-llvm").join(CLANG_NAME),
+        )
+        .unwrap();
+
+        remove_clang_link(&espup_dir, &toolchains.join("esp")).unwrap();
+        assert!(!espup_dir.exists());
+    }
+
     #[test]
     fn own_clang_link_is_found_through_symlinked_parents() {
         for dangling in [false, true] {
@@ -633,8 +779,6 @@ mod tests {
 #[async_trait]
 impl Installable for Llvm {
     async fn install(&self) -> Result<Vec<String>, Error> {
-        let mut exports: Vec<String> = Vec::new();
-
         #[cfg(unix)]
         let is_installed = self.installation_marker().is_file();
         #[cfg(windows)]
@@ -708,11 +852,6 @@ impl Installable for Llvm {
         #[cfg(windows)]
         if cfg!(windows) {
             let libclang_dll = format!("{}\\libclang.dll", self.get_lib_path());
-            exports.push(format!("$Env:LIBCLANG_PATH = \"{libclang_dll}\""));
-            exports.push(format!(
-                "$Env:PATH = \"{};\" + $Env:PATH",
-                self.get_lib_path()
-            ));
             unsafe {
                 env::set_var("LIBCLANG_BIN_PATH", self.get_lib_path());
                 env::set_var("LIBCLANG_PATH", libclang_dll);
@@ -720,26 +859,20 @@ impl Installable for Llvm {
         }
         #[cfg(unix)]
         if cfg!(unix) {
-            exports.push(format!("export LIBCLANG_PATH=\"{}\"", self.get_lib_path()));
             let espup_dir = BaseDirs::new().unwrap().home_dir().join(".espup");
             // The versions of a toolchain are in `<toolchain>/<CLANG_NAME>`.
             let toolchain_path = self.path.ancestors().nth(2).unwrap_or(&self.path);
             update_clang_link(&espup_dir, toolchain_path, Path::new(&self.get_lib_path()))?;
         }
 
+        #[cfg(windows)]
         if self.extended {
-            #[cfg(windows)]
-            if cfg!(windows) {
-                exports.push(format!("$Env:CLANG_PATH = \"{}\"", self.get_bin_path()));
-                unsafe {
-                    env::set_var("CLANG_PATH", self.get_bin_path());
-                }
+            unsafe {
+                env::set_var("CLANG_PATH", self.get_bin_path());
             }
-            #[cfg(unix)]
-            exports.push(format!("export CLANG_PATH=\"{}\"", self.get_bin_path()));
         }
 
-        Ok(exports)
+        Ok(self.exports())
     }
 
     fn name(&self) -> String {

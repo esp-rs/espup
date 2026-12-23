@@ -143,6 +143,47 @@ pub fn delete_env_variable(key: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// Deletes an environment variable for the current user if it points into `dir`.
+///
+/// The variables are shared by all the toolchains, so they can belong to another one.
+#[cfg(windows)]
+pub(crate) fn delete_env_variable_in(key: &str, dir: &Path) -> Result<(), Error> {
+    let environment = RegKey::predef(HKEY_CURRENT_USER).open_subkey("Environment")?;
+    if points_into(&environment, key, dir) {
+        delete_env_variable(key)?;
+    } else {
+        debug!(
+            "Not deleting '{key}', which doesn't point into '{}'",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
+/// Checks if the value `key` of `environment` is a path in `dir`.
+#[cfg(windows)]
+fn points_into(environment: &RegKey, key: &str, dir: &Path) -> bool {
+    environment
+        .get_value::<String, _>(key)
+        .is_ok_and(|path| is_in_windows_dir(&path, &dir.to_string_lossy()))
+}
+
+/// Checks if the Windows path `path` is `dir` or is inside of it.
+///
+/// Ignores the case and the kind of separators. Doesn't access the file system, so it returns
+/// `false` for paths with `..`, which could be anywhere.
+#[cfg(any(windows, test))]
+fn is_in_windows_dir(path: &str, dir: &str) -> bool {
+    let components = |path: &str| -> Vec<String> {
+        path.split(['/', '\\'])
+            .filter(|component| !component.is_empty() && *component != ".")
+            .map(str::to_lowercase)
+            .collect()
+    };
+    let (path, dir) = (components(path), components(dir));
+    !dir.is_empty() && path.starts_with(&dir) && !path.iter().any(|component| component == "..")
+}
+
 /// Returns the absolute path to the export file, uses the DEFAULT_EXPORT_FILE if no arg is provided.
 pub fn get_export_file(export_file: Option<PathBuf>) -> Result<PathBuf, Error> {
     if let Some(export_file) = export_file {
@@ -251,7 +292,16 @@ fn persist_windows_env(
         }
     }
 
-    if let Some(libclang_path) = get_variable("LIBCLANG_PATH") {
+    // `LIBCLANG_BIN_PATH` is only set if LLVM was installed now. Otherwise, the other variables are
+    // inherited, and may be older than the persisted ones.
+    let llvm_bin_path = get_variable("LIBCLANG_BIN_PATH");
+    let is_installed = |path: &String| {
+        llvm_bin_path
+            .as_ref()
+            .is_some_and(|bin_path| path.starts_with(bin_path))
+    };
+
+    if let Some(libclang_path) = get_variable("LIBCLANG_PATH").filter(is_installed) {
         set_variable("LIBCLANG_PATH", &libclang_path)?;
     }
 
@@ -262,7 +312,7 @@ fn persist_windows_env(
         }
     }
 
-    if let Some(clang_path) = get_variable("CLANG_PATH") {
+    if let Some(clang_path) = get_variable("CLANG_PATH").filter(is_installed) {
         set_variable("CLANG_PATH", &clang_path)?;
     }
 
@@ -319,8 +369,8 @@ mod tests {
     use crate::{
         env::{
             DEFAULT_EXPORT_FILE, PathType, append_path_separator, create_export_file,
-            get_export_file, no_exports_msg, path_type_to_write, persist_windows_env,
-            strip_path_separator,
+            get_export_file, is_in_windows_dir, no_exports_msg, path_type_to_write,
+            persist_windows_env, strip_path_separator,
         },
         error::Error,
     };
@@ -424,10 +474,97 @@ mod tests {
     }
 
     #[test]
+    fn inherited_windows_llvm_variables_are_not_persisted() {
+        // Without `-e`, only `CLANG_PATH` is inherited.
+        for (llvm_bin_path, expected) in [
+            (None, &["PATH"][..]),
+            (Some(r"C:\esp\bin"), &["LIBCLANG_PATH", "PATH"]),
+        ] {
+            let mut written = Vec::new();
+            persist_windows_env(
+                "existing".into(),
+                |key| match key {
+                    "RISCV_GCC" => Some(r"C:\riscv\bin".into()),
+                    "LIBCLANG_BIN_PATH" => llvm_bin_path.map(str::to_string),
+                    "LIBCLANG_PATH" => Some(r"C:\esp\bin\libclang.dll".into()),
+                    "CLANG_PATH" => Some(r"C:\other\bin\clang.exe".into()),
+                    _ => None,
+                },
+                |key, _| {
+                    written.push(key.to_string());
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(written, expected);
+        }
+    }
+
+    #[test]
+    fn windows_paths_are_only_found_in_their_own_toolchain() {
+        let dir = r"C:\Users\Me\.rustup\toolchains\esp";
+        for path in [
+            r"C:\Users\Me\.rustup\toolchains\esp\xtensa-esp32-elf-clang\esp-clang\bin\libclang.dll",
+            r"c:\users\ME\.rustup\Toolchains\ESP\clang.exe",
+            "C:/Users/Me/.rustup/toolchains/esp/clang.exe",
+            r"C:\Users\Me/.rustup\\toolchains\.\esp\clang.exe",
+            dir,
+        ] {
+            assert!(is_in_windows_dir(path, dir), "{path}");
+            let dir = format!("{}/", dir.replace('\\', "/"));
+            assert!(is_in_windows_dir(path, &dir), "{path}");
+        }
+        for path in [
+            "",
+            r"C:\Users\Me\.rustup\toolchains",
+            r"C:\Users\Me\.rustup\toolchains\esp-test\clang.exe",
+            r"C:\Users\Me\.rustup\toolchains\b\clang.exe",
+            r"C:\Users\Me\.rustup\toolchains\esp\..\b\clang.exe",
+            r"D:\Users\Me\.rustup\toolchains\esp\clang.exe",
+            r"%USERPROFILE%\.rustup\toolchains\esp\clang.exe",
+            r"C:\Program Files\LLVM\bin\libclang.dll",
+        ] {
+            assert!(!is_in_windows_dir(path, dir), "{path}");
+        }
+        assert!(!is_in_windows_dir(dir, ""));
+        assert!(!is_in_windows_dir(
+            dir,
+            r"C:\Users\Me\.rustup\toolchains\esp-test"
+        ));
+    }
+
+    // Must never touch `HKCU\Environment`, so it only uses its own temporary key.
+    #[cfg(windows)]
+    #[test]
+    fn registry_variables_are_only_found_in_their_own_toolchain() {
+        use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let key_path = format!(r"Software\espup-test-{}-points-into", std::process::id());
+        let (key, _) = hkcu.create_subkey(&key_path).unwrap();
+        key.set_value("CLANG_PATH", &r"C:\toolchains\esp-test\clang.exe")
+            .unwrap();
+        key.set_value("NUMBER", &1u32).unwrap();
+        let found = [
+            ("CLANG_PATH", r"c:/toolchains/esp-test"),
+            ("CLANG_PATH", r"C:\toolchains\esp"),
+            ("NUMBER", r"C:\toolchains\esp"),
+            ("MISSING", r"C:\toolchains\esp"),
+        ]
+        .map(|(name, dir)| super::points_into(&key, name, dir.as_ref()));
+        hkcu.delete_subkey_all(&key_path).unwrap();
+        assert_eq!(found, [true, false, false, false]);
+    }
+
+    #[test]
     fn windows_variable_write_errors_are_propagated() {
         let result = persist_windows_env(
             "existing".into(),
-            |key| (key == "CLANG_PATH").then(|| "clang.exe".into()),
+            |key| match key {
+                "LIBCLANG_BIN_PATH" => Some(r"C:\esp\bin".into()),
+                "CLANG_PATH" => Some(r"C:\esp\bin\clang.exe".into()),
+                _ => None,
+            },
             |key, _| {
                 assert_eq!(key, "CLANG_PATH");
                 Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into())
