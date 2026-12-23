@@ -4,7 +4,7 @@
 use crate::env::set_env;
 use crate::{
     cli::InstallOpts,
-    env::{create_export_file, get_export_file, print_post_install_msg},
+    env::{create_export_file, get_export_file, no_exports_msg, print_post_install_msg},
     error::Error,
     host_triple::get_host_triple,
     targets::Target,
@@ -564,13 +564,19 @@ pub async fn install(args: InstallOpts, install_mode: InstallMode) -> Result<()>
 
     create_export_file(&export_file, &exports)?;
     #[cfg(windows)]
-    set_env()?;
+    if !exports.is_empty() {
+        set_env()?;
+    }
     match install_mode {
         InstallMode::Install => info!("Installation successfully completed!"),
         InstallMode::Update => info!("Update successfully completed!"),
     }
 
-    print_post_install_msg(&export_file)?;
+    if exports.is_empty() {
+        println!("{}", no_exports_msg(&export_file));
+    } else {
+        print_post_install_msg(&export_file)?;
+    }
     Ok(())
 }
 

@@ -13,6 +13,8 @@ use crate::{
 use async_trait::async_trait;
 #[cfg(unix)]
 use directories::BaseDirs;
+#[cfg(unix)]
+use log::debug;
 use log::{info, warn};
 use miette::Result;
 use regex::Regex;
@@ -256,6 +258,12 @@ impl Llvm {
     /// Uninstall LLVM toolchain.
     pub async fn uninstall(toolchain_path: &Path) -> Result<(), Error> {
         info!("Uninstalling Xtensa LLVM");
+        // The link has to be resolved before removing the directory that it points to.
+        #[cfg(unix)]
+        remove_clang_link(
+            &BaseDirs::new().unwrap().home_dir().join(".espup"),
+            toolchain_path,
+        )?;
         let llvm_path = toolchain_path.join(CLANG_NAME);
         if llvm_path.exists() {
             #[cfg(windows)]
@@ -346,24 +354,153 @@ impl Llvm {
             remove_dir_all(&llvm_path)
                 .await
                 .map_err(|_| Error::RemoveDirectory(llvm_path.display().to_string()))?;
-            #[cfg(unix)]
-            if cfg!(unix) {
-                let espup_dir = BaseDirs::new().unwrap().home_dir().join(".espup");
-
-                if espup_dir.exists() {
-                    remove_dir_all(espup_dir.display().to_string())
-                        .await
-                        .map_err(|_| Error::RemoveDirectory(espup_dir.display().to_string()))?;
-                }
-            }
         }
         Ok(())
     }
 }
 
+/// Removes the `esp-clang` link of `espup_dir` if it points into `toolchain_path`, and then
+/// `espup_dir` if it is empty.
+///
+/// `espup_dir` is shared by all the toolchains, so anything else in it is kept.
+#[cfg(unix)]
+fn remove_clang_link(espup_dir: &Path, toolchain_path: &Path) -> Result<(), Error> {
+    let link = espup_dir.join("esp-clang");
+    // Fails if `link` doesn't exist or isn't a link, so other files are never removed.
+    if let Ok(target) = fs::read_link(&link) {
+        let target = resolve_existing(&espup_dir.join(target));
+        if !target.starts_with(resolve_existing(toolchain_path)) {
+            debug!(
+                "Keeping '{}', which points to '{}'",
+                link.display(),
+                target.display()
+            );
+            return Ok(());
+        }
+        debug!("Removing '{}'", link.display());
+        fs::remove_file(&link)?;
+    }
+    // Only succeeds if the directory is empty. A leftover directory is harmless.
+    if let Err(err) = fs::remove_dir(espup_dir) {
+        debug!("Keeping '{}': {err}", espup_dir.display());
+    }
+    Ok(())
+}
+
+/// Resolves the symlinks of the part of `path` that exists.
+///
+/// `canonicalize` fails for paths that don't exist, such as the target of a dangling link.
+#[cfg(unix)]
+fn resolve_existing(path: &Path) -> PathBuf {
+    path.ancestors()
+        .find_map(|ancestor| {
+            let resolved = ancestor.canonicalize().ok()?;
+            Some(resolved.join(path.strip_prefix(ancestor).ok()?))
+        })
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// Creates `toolchains/<name>` with an LLVM installation, and returns both directories.
+    fn create_toolchain(root: &Path, name: &str) -> (PathBuf, PathBuf) {
+        let toolchain = root.join("toolchains").join(name);
+        let lib = toolchain.join(CLANG_NAME).join("version/esp-clang/lib");
+        fs::create_dir_all(&lib).unwrap();
+        (toolchain, lib)
+    }
+
+    /// Creates `.espup/esp-clang` pointing to `target`, and returns both paths.
+    fn create_link(root: &Path, target: &Path) -> (PathBuf, PathBuf) {
+        let espup_dir = root.join(".espup");
+        let link = espup_dir.join("esp-clang");
+        fs::create_dir(&espup_dir).unwrap();
+        symlink(target, &link).unwrap();
+        (espup_dir, link)
+    }
+
+    #[test]
+    fn clang_link_to_another_toolchain_is_kept() {
+        // `esp` is a string prefix of `esp-test`, but not its parent directory.
+        for (linked, uninstalled) in [("esp", "b"), ("esp-test", "esp"), ("esp", "esp-test")] {
+            for dangling in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                let (linked, lib) = create_toolchain(root.path(), linked);
+                let (uninstalled, _) = create_toolchain(root.path(), uninstalled);
+                let (espup_dir, link) = create_link(root.path(), &lib);
+                if dangling {
+                    fs::remove_dir_all(linked).unwrap();
+                }
+                remove_clang_link(&espup_dir, &uninstalled).unwrap();
+                assert_eq!(fs::read_link(link).unwrap(), lib);
+            }
+        }
+    }
+
+    #[test]
+    fn own_clang_link_and_empty_directory_are_removed() {
+        for dangling in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let (toolchain, lib) = create_toolchain(root.path(), "esp");
+            let (espup_dir, _) = create_link(root.path(), &lib);
+            if dangling {
+                fs::remove_dir_all(toolchain.join(CLANG_NAME)).unwrap();
+            }
+            remove_clang_link(&espup_dir, &toolchain).unwrap();
+            assert!(!espup_dir.exists());
+            assert!(toolchain.exists());
+            // There is nothing left to remove.
+            remove_clang_link(&espup_dir, &toolchain).unwrap();
+        }
+    }
+
+    #[test]
+    fn own_clang_link_is_found_through_symlinked_parents() {
+        for dangling in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let real = root.path().join("real");
+            let alias = root.path().join("alias");
+            let (toolchain, lib) = create_toolchain(&real, "esp");
+            symlink(&real, &alias).unwrap();
+            let (espup_dir, _) = create_link(root.path(), &lib);
+            if dangling {
+                fs::remove_dir_all(toolchain.join(CLANG_NAME)).unwrap();
+            }
+            remove_clang_link(&espup_dir, &alias.join("toolchains/esp")).unwrap();
+            assert!(!espup_dir.exists());
+        }
+    }
+
+    #[test]
+    fn other_files_in_the_espup_directory_are_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let (toolchain, lib) = create_toolchain(root.path(), "esp");
+        let (espup_dir, link) = create_link(root.path(), &lib);
+        let other = espup_dir.join("other");
+        fs::write(&other, "data").unwrap();
+        remove_clang_link(&espup_dir, &toolchain).unwrap();
+        assert!(link.symlink_metadata().is_err());
+        assert_eq!(fs::read_to_string(other).unwrap(), "data");
+    }
+
+    #[test]
+    fn clang_path_that_is_not_a_link_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let (toolchain, _) = create_toolchain(root.path(), "esp");
+        let espup_dir = root.path().join(".espup");
+        let clang = espup_dir.join("esp-clang");
+
+        fs::create_dir_all(&clang).unwrap();
+        remove_clang_link(&espup_dir, &toolchain).unwrap();
+        assert!(clang.is_dir());
+
+        fs::remove_dir(&clang).unwrap();
+        fs::write(&clang, "data").unwrap();
+        remove_clang_link(&espup_dir, &toolchain).unwrap();
+        assert_eq!(fs::read_to_string(&clang).unwrap(), "data");
+    }
 
     #[tokio::test]
     async fn failed_download_is_not_reused_on_retry() {
