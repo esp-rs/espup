@@ -46,6 +46,23 @@ pub const RE_EXTENDED_SEMANTIC_VERSION: &str = r"^(?P<major>0|[1-9]\d*)\.(?P<min
 pub const RE_ANY_SEMANTIC_VERSION: &str =
     r"^(0|[1-9]\d*)(\.(0|[1-9]\d*)(\.(0|[1-9]\d*)(\.(0|[1-9]\d*))?)?)?$";
 
+/// Parses the components of a version in the extended semantic version format.
+///
+/// Returns `None` if the format is not valid or if a component is too large.
+pub(crate) fn parse_extended_version(version: &str) -> Option<(u32, u32, u32, u32)> {
+    lazy_static::lazy_static! {
+        static ref RE_EXTENDED: Regex = Regex::new(RE_EXTENDED_SEMANTIC_VERSION).unwrap();
+    };
+
+    let components = RE_EXTENDED.captures(version)?;
+    Some((
+        components["major"].parse().ok()?,
+        components["minor"].parse().ok()?,
+        components["patch"].parse().ok()?,
+        components["subpatch"].parse().ok()?,
+    ))
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct XtensaRust {
     /// Path to the cargo home directory.
@@ -145,26 +162,12 @@ impl XtensaRust {
     /// The list of candidate versions is expected to be given in the extended semantic version format.
     fn find_latest_version(version: &str, candidates: &[String]) -> Result<String, Error> {
         lazy_static::lazy_static! {
-            static ref RE_EXTENDED: Regex = Regex::new(RE_EXTENDED_SEMANTIC_VERSION).unwrap();
             static ref RE_ANY_SEMVER: Regex = Regex::new(RE_ANY_SEMANTIC_VERSION).unwrap();
         };
 
         if !RE_ANY_SEMVER.is_match(version) {
             return Err(Error::InvalidVersion(version.to_string()));
         }
-
-        let extract_version_components = |version: &str| -> (u8, u8, u8, u8) {
-            RE_EXTENDED
-                .captures(version)
-                .and_then(|cap| {
-                    let major = cap.name("major").unwrap().as_str().parse().ok()?;
-                    let minor = cap.name("minor").unwrap().as_str().parse().ok()?;
-                    let patch = cap.name("patch").unwrap().as_str().parse().ok()?;
-                    let subpatch = cap.name("subpatch").unwrap().as_str().parse().ok()?;
-                    Some((major, minor, patch, subpatch))
-                })
-                .unwrap_or_else(|| panic!("Version {version} is not in the extended semver format"))
-        };
 
         // Match complete components: `1.8` must not match `1.82`, and a full
         // version such as `1.82.0.1` must not match `1.82.0.10`.
@@ -176,13 +179,9 @@ impl XtensaRust {
                 .eq(version.split('.'))
         });
 
-        // Now find the latest
+        // Now find the latest, ignoring release tags in any other format
         let max_version = candidates
-            .map(move |candidate| {
-                let components = extract_version_components(candidate.as_str());
-
-                (candidate, components)
-            })
+            .filter_map(|candidate| Some((candidate, parse_extended_version(candidate)?)))
             .max_by_key(|(_, components)| *components)
             .map(|(version, _)| version.clone());
 
@@ -497,11 +496,16 @@ pub async fn check_rust_installation() -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use crate::{
+        error::Error,
+        host_triple::HostTriple,
         logging::initialize_logger,
-        toolchain::rust::{XtensaRust, get_cargo_home, get_rustup_home},
+        toolchain::{
+            llvm::Llvm,
+            rust::{XtensaRust, get_cargo_home, get_rustup_home},
+        },
     };
     use directories::BaseDirs;
-    use std::env;
+    use std::{env, path::Path};
     use tempfile::TempDir;
 
     #[test]
@@ -581,6 +585,62 @@ mod tests {
         }
         assert!(XtensaRust::find_latest_version("1.8", &["1.82.0.1".into()]).is_err());
         assert!(XtensaRust::find_latest_version("1.82.0.1", &["1.82.0.10".into()]).is_err());
+    }
+
+    #[test]
+    fn large_or_malformed_versions_do_not_panic() {
+        // `\d` also matches digits that can't be parsed as a number.
+        const TOO_LARGE: &str = "1.99999999999999999999.0.0";
+        const NON_ASCII: &str = "1.9\u{663}.0.0";
+
+        let candidates = [
+            "1.95.0.0",
+            "1.300.0.0",
+            "1.95.0.0-rc.1",
+            "1.96",
+            "nightly",
+            TOO_LARGE,
+            NON_ASCII,
+        ]
+        .map(String::from);
+        for (request, expected) in [
+            ("1", Some("1.300.0.0")),
+            ("1.300", Some("1.300.0.0")),
+            ("1.300.0.0", Some("1.300.0.0")),
+            ("1.95", Some("1.95.0.0")),
+            ("1.96", None),
+            ("1.301.0.0", None),
+            (TOO_LARGE, None),
+            (NON_ASCII, None),
+        ] {
+            assert_eq!(
+                XtensaRust::find_latest_version(request, &candidates)
+                    .ok()
+                    .as_deref(),
+                expected,
+                "{request:?}"
+            );
+        }
+
+        // `--skip-version-parse` passes the version as is.
+        for (version, valid) in [
+            ("1.95.0.0", true),
+            ("1.300.0.0", true),
+            ("256.256.256.256", true),
+            ("1.95.0", false),
+            ("", false),
+            (TOO_LARGE, false),
+            (NON_ASCII, false),
+        ] {
+            let llvm = Llvm::new(Path::new("esp"), &HostTriple::default(), false, version);
+            match llvm {
+                Ok(_) => assert!(valid, "{version:?}"),
+                Err(Error::InvalidVersion(invalid)) => {
+                    assert!(!valid && invalid == version, "{version:?}")
+                }
+                Err(err) => panic!("{version:?}: {err}"),
+            }
+        }
     }
 
     #[test]
