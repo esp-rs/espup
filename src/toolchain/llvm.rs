@@ -8,7 +8,10 @@ use crate::{
 use crate::{
     error::Error,
     host_triple::HostTriple,
-    toolchain::{Installable, download_file, rust::RE_EXTENDED_SEMANTIC_VERSION},
+    toolchain::{
+        Installable, checksum::fetch_sha256, download_verified_file,
+        rust::RE_EXTENDED_SEMANTIC_VERSION,
+    },
 };
 use async_trait::async_trait;
 #[cfg(unix)]
@@ -83,6 +86,33 @@ impl Llvm {
             }
         }
         Ok(())
+    }
+
+    /// Gets the name of the file with the checksum of an archive of the release, if any.
+    fn checksum_file_name(&self, archive: &str) -> Option<String> {
+        let version = &self.version;
+        match version.as_str() {
+            DEFAULT_LLVM_15_VERSION | DEFAULT_LLVM_16_VERSION => None,
+            // The "libs" archives of these releases are listed in their own file.
+            DEFAULT_LLVM_18_VERSION | DEFAULT_LLVM_19_VERSION | DEFAULT_LLVM_20_VERSION
+                if archive.starts_with("libs-") =>
+            {
+                Some(format!("libs-clang-{version}-checksum.sha256"))
+            }
+            _ => Some(format!("clang-{version}-checksum.sha256")),
+        }
+    }
+
+    /// Gets the expected hash of an archive of the release, if it was published.
+    async fn archive_sha256(&self, archive: &str) -> Result<Option<String>, Error> {
+        let Some(checksum_file) = self.checksum_file_name(archive) else {
+            info!(
+                "Can't verify '{archive}': there are no published checksums for LLVM {}",
+                self.version
+            );
+            return Ok(None);
+        };
+        fetch_sha256(&format!("{}/{checksum_file}", self.repository_url), archive).await
     }
 
     /// Gets the name of the LLVM arch based on the host triple.
@@ -364,6 +394,7 @@ impl Llvm {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::toolchain::checksum::tests::TestServer;
 
     #[tokio::test]
     async fn failed_download_is_not_reused_on_retry() {
@@ -380,6 +411,67 @@ mod tests {
         assert!(!llvm.installation_marker().is_file());
         assert!(llvm.install().await.is_err());
         assert!(!llvm.installation_marker().is_file());
+    }
+
+    #[test]
+    fn checksum_files_match_the_published_ones() {
+        for (rust_version, libs, full) in [
+            ("1.69.0.0", None, None),
+            ("1.77.0.0", None, None),
+            ("1.81.0.0", Some("clang-"), Some("clang-")),
+            ("1.84.0.0", Some("libs-clang-"), Some("clang-")),
+            ("1.88.0.0", Some("libs-clang-"), Some("clang-")),
+            ("1.93.0.0", Some("libs-clang-"), Some("clang-")),
+            ("1.98.0.0", Some("clang-"), Some("clang-")),
+            ("1.99.0.0", Some("clang-"), Some("clang-")),
+        ] {
+            for extended in [false, true] {
+                let host = HostTriple::default();
+                let llvm = Llvm::new(Path::new(""), &host, extended, rust_version).unwrap();
+                for (archive, prefix) in
+                    [(&llvm.file_name_libs, libs), (&llvm.file_name_full, full)]
+                {
+                    if let Some(archive) = archive {
+                        assert_eq!(
+                            llvm.checksum_file_name(archive),
+                            prefix.map(|name| format!("{name}{}-checksum.sha256", llvm.version)),
+                            "{archive}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unverified_archives_are_not_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut llvm = Llvm::new(dir.path(), &HostTriple::default(), false, "1.99.0.0").unwrap();
+        let archive = llvm.file_name_libs.clone().unwrap();
+        let checksum_file = llvm.checksum_file_name(&archive).unwrap();
+        // If it wasn't verified, extracting this archive would fail with another error.
+        let content = b"not an archive".to_vec();
+
+        let sums = format!("{} *{archive}\n", "0".repeat(64)).into_bytes();
+        let server = TestServer::new([
+            (checksum_file.clone(), "200 OK", sums),
+            (archive.clone(), "200 OK", content.clone()),
+        ]);
+        llvm.repository_url = server.url.clone();
+        assert!(matches!(
+            llvm.install().await,
+            Err(Error::ChecksumMismatch { archive: name, .. }) if name == archive
+        ));
+        assert!(fs::read_dir(&llvm.path).unwrap().next().is_none());
+
+        // The archive isn't even downloaded if the checksum file is unavailable.
+        let server = TestServer::new([
+            (checksum_file, "503 Service Unavailable", vec![]),
+            (archive.clone(), "200 OK", content),
+        ]);
+        llvm.repository_url = server.url.clone();
+        assert!(matches!(llvm.install().await, Err(Error::HttpError(_))));
+        assert!(!server.requests().iter().any(|(path, _)| *path == archive));
     }
 
     #[test]
@@ -435,12 +527,14 @@ impl Installable for Llvm {
                 // Do not resume another version's partial archive in the shared Windows directory.
                 #[cfg(windows)]
                 let download_name = file_name_libs;
-                download_file(
+                let sha256 = self.archive_sha256(file_name_libs).await?;
+                download_verified_file(
                     format!("{}/{}", self.repository_url, file_name_libs),
                     download_name,
                     self.path.to_str().unwrap(),
                     true,
                     false,
+                    sha256.as_deref(),
                 )
                 .await?;
             }
@@ -449,12 +543,14 @@ impl Installable for Llvm {
                 let download_name = "idf_tool_xtensa_elf_clang.full.tar.xz";
                 #[cfg(windows)]
                 let download_name = file_name_full;
-                download_file(
+                let sha256 = self.archive_sha256(file_name_full).await?;
+                download_verified_file(
                     format!("{}/{}", self.repository_url, file_name_full),
                     download_name,
                     self.path.to_str().unwrap(),
                     true,
                     false,
+                    sha256.as_deref(),
                 )
                 .await?;
             }

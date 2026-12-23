@@ -8,7 +8,7 @@ use crate::{
 use crate::{
     error::Error,
     host_triple::HostTriple,
-    toolchain::{Installable, download_file},
+    toolchain::{Installable, checksum::fetch_sha256, download_verified_file},
 };
 use async_trait::async_trait;
 use log::{debug, info, warn};
@@ -41,6 +41,12 @@ impl Gcc {
     #[cfg(unix)]
     fn installation_marker(&self) -> PathBuf {
         self.path.join(".espup-installed")
+    }
+
+    /// Gets the URL of the file with the checksums of all the archives of the release.
+    fn checksum_url(&self) -> String {
+        let release = format!("esp-{}", self.release_version);
+        format!("{DEFAULT_GCC_REPOSITORY}/{release}/crosstool-NG-{release}-checksum.sha256")
     }
 
     /// Gets the binary path.
@@ -111,17 +117,19 @@ impl Installable for Gcc {
                 "{}/esp-{}/{}",
                 DEFAULT_GCC_REPOSITORY, self.release_version, gcc_file
             );
+            let sha256 = fetch_sha256(&self.checksum_url(), &gcc_file).await?;
             #[cfg(unix)]
             let download_name = format!("{}.{}", self.arch, extension);
             // Windows versions share a directory, so partial archives must be version-specific too.
             #[cfg(windows)]
             let download_name = gcc_file;
-            download_file(
+            download_verified_file(
                 gcc_dist_url,
                 &download_name,
                 &self.path.display().to_string(),
                 true,
                 false,
+                sha256.as_deref(),
             )
             .await?;
             #[cfg(unix)]
@@ -171,6 +179,16 @@ mod tests {
         assert!(!gcc.installation_marker().is_file());
         File::create(gcc.installation_marker()).unwrap();
         assert!(gcc.installation_marker().is_file());
+    }
+
+    #[test]
+    fn checksum_url_matches_the_published_file() {
+        let version = Some("14.2.0_20241119".into());
+        let gcc = Gcc::new(RISCV_GCC, &HostTriple::default(), Path::new(""), version);
+        assert_eq!(
+            gcc.checksum_url(),
+            "https://github.com/espressif/crosstool-NG/releases/download/esp-14.2.0_20241119/crosstool-NG-esp-14.2.0_20241119-checksum.sha256"
+        );
     }
 
     #[tokio::test]

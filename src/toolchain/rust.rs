@@ -4,9 +4,9 @@ use crate::{
     error::Error,
     host_triple::HostTriple,
     toolchain::{
-        Installable, download_file,
+        Installable, download_verified_file,
         gcc::{RISCV_GCC, XTENSA_GCC},
-        github_latest_release_tag, github_query,
+        github_latest_release_tag, github_query, github_query_with,
         llvm::CLANG_NAME,
     },
 };
@@ -18,12 +18,15 @@ use regex::Regex;
 #[cfg(unix)]
 use std::fs::create_dir_all;
 use std::{
+    collections::{BTreeMap, HashMap},
     env,
     fmt::Debug,
     fs::read_dir,
     io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::Mutex,
+    time::Duration,
 };
 #[cfg(unix)]
 use tempfile::tempdir_in;
@@ -39,6 +42,18 @@ const XTENSA_RUST_GITHUB_REPOSITORY: &str = "esp-rs/rust-build";
 /// Xtensa Rust Toolchain API URL
 const XTENSA_RUST_API_URL: &str =
     "https://api.github.com/repos/esp-rs/rust-build/releases?page=1&per_page=100";
+
+/// Xtensa Rust Toolchain API URL of a single release, without its tag
+const XTENSA_RUST_RELEASE_API_URL: &str =
+    "https://api.github.com/repos/esp-rs/rust-build/releases/tags";
+
+/// SHA-256 hashes of the archives of a release, by download URL. `None` if the query failed.
+type ReleaseSha256s = Option<HashMap<String, String>>;
+
+/// Hashes of the releases that were already queried, successfully or not, by version.
+///
+/// The GitHub API is rate-limited, so the query is shared by all archives and retries.
+static RELEASE_SHA256S: Mutex<BTreeMap<String, ReleaseSha256s>> = Mutex::new(BTreeMap::new());
 
 /// Xtensa Rust Toolchain version regex.
 pub const RE_EXTENDED_SEMANTIC_VERSION: &str = r"^(?P<major>0|[1-9]\d*)\.(?P<minor>0|[1-9]\d*)\.(?P<patch>0|[1-9]\d*)\.(?P<subpatch>0|[1-9]\d*)$";
@@ -134,7 +149,37 @@ impl XtensaRust {
             candidates.push(release["tag_name"].to_string().replace(['\"', 'v'], ""));
         }
 
-        Self::find_latest_version(version, &candidates)
+        let version = Self::find_latest_version(version, &candidates)?;
+        // The response includes the hashes, which saves another query to install this version.
+        if let Some(index) = candidates.iter().position(|tag| *tag == version) {
+            RELEASE_SHA256S
+                .lock()
+                .unwrap()
+                .insert(version.clone(), Some(parse_release_sha256s(&json[index])));
+        }
+        Ok(version)
+    }
+
+    /// Gets the expected hash of an archive of the release, if it can be determined.
+    ///
+    /// The releases have no checksum files, so the hashes can only be obtained from the GitHub
+    /// API. Installing must not depend on it, so any failure just skips the verification.
+    async fn archive_sha256(&self, url: &str) -> Option<String> {
+        // The API only knows the archives of the official releases.
+        if !url.starts_with(DEFAULT_XTENSA_RUST_REPOSITORY) {
+            return None;
+        }
+        let version = self.version.clone();
+        let sha256s = tokio::task::spawn_blocking(move || {
+            release_sha256s(&version, XTENSA_RUST_RELEASE_API_URL)
+        })
+        .await
+        .ok()??;
+        let sha256 = sha256s.get(url).cloned();
+        if sha256.is_none() {
+            info!("Can't verify '{url}': GitHub has no checksum for it");
+        }
+        sha256
     }
 
     /// Find the latest matching version of the Xtensa toolchain.
@@ -261,21 +306,23 @@ impl Installable for XtensaRust {
             let tmp_dir = tempdir_in(path)?;
             let tmp_dir_path = &tmp_dir.path().display().to_string();
 
-            download_file(
+            download_verified_file(
                 self.src_dist_url.clone(),
                 "rust-src.tar.xz",
                 tmp_dir_path,
                 true,
                 false,
+                self.archive_sha256(&self.src_dist_url).await.as_deref(),
             )
             .await?;
 
-            download_file(
+            download_verified_file(
                 self.dist_url.clone(),
                 "rust.tar.xz",
                 tmp_dir_path,
                 true,
                 false,
+                self.archive_sha256(&self.dist_url).await.as_deref(),
             )
             .await?;
 
@@ -326,12 +373,13 @@ impl Installable for XtensaRust {
         // script in dist is not available for the plaform. It's sufficient to extract the toolchain
         #[cfg(windows)]
         if cfg!(windows) {
-            download_file(
+            download_verified_file(
                 self.dist_url.clone(),
                 "rust.zip",
                 &self.toolchain_destination.display().to_string(),
                 true,
                 true,
+                self.archive_sha256(&self.dist_url).await.as_deref(),
             )
             .await?;
         }
@@ -342,6 +390,37 @@ impl Installable for XtensaRust {
     fn name(&self) -> String {
         "Xtensa Rust".to_string()
     }
+}
+
+/// Gets the hashes of the archives of a release, querying the GitHub API at most once.
+fn release_sha256s(version: &str, api_url: &str) -> ReleaseSha256s {
+    let mut releases = RELEASE_SHA256S.lock().unwrap();
+    if let Some(sha256s) = releases.get(version) {
+        return sha256s.clone();
+    }
+    // Don't delay the installation if the API is unreachable.
+    let sha256s = github_query_with(&format!("{api_url}/v{version}"), 0, Duration::from_secs(10))
+        .map(|release| parse_release_sha256s(&release))
+        .inspect_err(|err| {
+            warn!("Can't verify Xtensa Rust {version}, failed to get its checksums: {err}")
+        })
+        .ok();
+    releases.insert(version.to_string(), sha256s.clone());
+    sha256s
+}
+
+/// Extracts the hashes from a release of the GitHub API.
+///
+/// GitHub didn't compute them for the assets of old releases, up to v1.87.0.0.
+fn parse_release_sha256s(release: &serde_json::Value) -> HashMap<String, String> {
+    let assets = release["assets"].as_array().into_iter().flatten();
+    assets
+        .filter_map(|asset| {
+            let url = asset["browser_download_url"].as_str()?;
+            let sha256 = asset["digest"].as_str()?.strip_prefix("sha256:")?;
+            Some((url.to_string(), sha256.to_ascii_lowercase()))
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -498,10 +577,13 @@ pub async fn check_rust_installation() -> Result<(), Error> {
 mod tests {
     use crate::{
         logging::initialize_logger,
-        toolchain::rust::{XtensaRust, get_cargo_home, get_rustup_home},
+        toolchain::{
+            checksum::tests::TestServer,
+            rust::{XtensaRust, get_cargo_home, get_rustup_home, release_sha256s},
+        },
     };
     use directories::BaseDirs;
-    use std::env;
+    use std::{collections::HashMap, env};
     use tempfile::TempDir;
 
     #[test]
@@ -619,5 +701,41 @@ mod tests {
             env::set_var("RUSTUP_HOME", rustup_home.to_str().unwrap());
         }
         assert_eq!(get_rustup_home(), rustup_home);
+    }
+
+    #[test]
+    fn release_checksums_are_queried_once_and_failures_are_ignored() {
+        let release = r#"{"assets": [
+            {"browser_download_url": "https://host/new.tar.xz", "digest": "sha256:ABC"},
+            {"browser_download_url": "https://host/other.tar.xz", "digest": "md5:abc"},
+            {"browser_download_url": "https://host/old.tar.xz", "digest": null}
+        ]}"#;
+        let hashes = HashMap::from([("https://host/new.tar.xz".into(), "abc".into())]);
+        for (version, status, body, expected) in [
+            ("test-ok", "200 OK", release, Some(hashes)),
+            ("test-no-assets", "200 OK", "{}", Some(HashMap::new())),
+            ("test-not-json", "200 OK", "<html>", None),
+            ("test-rate-limit", "403 rate limit exceeded", "{}", None),
+            ("test-secondary-limit", "429 Too Many Requests", "{}", None),
+            ("test-invalid-token", "401 Unauthorized", "{}", None),
+            ("test-server-error", "503 Service Unavailable", "", None),
+        ] {
+            let server = TestServer::new([(format!("v{version}"), status, body.into())]);
+            for _ in 0..3 {
+                assert_eq!(release_sha256s(version, &server.url), expected, "{version}");
+            }
+            assert_eq!(server.requests().len(), 1, "{version}");
+        }
+        assert_eq!(
+            release_sha256s("test-unreachable", &TestServer::unreachable_url()),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn only_official_archives_are_looked_up() {
+        // Neither the query nor its cache are used for other URLs.
+        let xtensa_rust = XtensaRust::default();
+        assert_eq!(xtensa_rust.archive_sha256("http://localhost/a").await, None);
     }
 }
