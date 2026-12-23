@@ -48,6 +48,9 @@ lazy_static::lazy_static! {
 
 static DISABLE_HTTP_TIMEOUTS: AtomicBool = AtomicBool::new(false);
 
+/// Limit for establishing a connection, including the TLS and proxy handshakes.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub enum InstallMode {
     Install,
     Update,
@@ -71,15 +74,23 @@ pub trait Installable {
 /// - all_proxy
 /// - ALL_PROXY
 ///
-/// hence we will check for all of them
-fn https_proxy() -> Option<String> {
-    for proxy in ["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"] {
-        if let Ok(proxy_addr) = std::env::var(proxy) {
-            info!("Using HTTPS proxy from environment variable {proxy}");
-            return Some(proxy_addr);
-        }
+/// hence we will check for all of them, treating empty values as unset. Hosts matching
+/// `NO_PROXY`/`no_proxy` bypass the proxy.
+///
+/// The proxy detection built into `reqwest` isn't enough: it silently connects directly when
+/// it can't parse the URL, e.g. because of unescaped characters in the password, and doesn't
+/// use the default SOCKS port.
+fn https_proxy() -> Result<Option<reqwest::Proxy>, Error> {
+    for name in ["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"] {
+        let Some(url) = env::var(name).ok().filter(|url| !url.is_empty()) else {
+            continue;
+        };
+        // Never log or return the URL, it may contain credentials.
+        let proxy = reqwest::Proxy::https(&url).map_err(|_| Error::InvalidProxy(name))?;
+        info!("Found HTTPS proxy in environment variable {name}");
+        return Ok(Some(proxy.no_proxy(reqwest::NoProxy::from_env())));
     }
-    None
+    Ok(None)
 }
 
 fn disable_http_timeouts() -> bool {
@@ -97,21 +108,25 @@ fn build_proxy_blocking_client() -> Result<Client, Error> {
         debug!("HTTP timeouts disabled for blocking client");
         builder = builder.timeout(None);
     }
-    if let Some(proxy) = https_proxy() {
-        builder = builder.proxy(reqwest::Proxy::https(&proxy).unwrap());
+    if let Some(proxy) = https_proxy()? {
+        builder = builder.proxy(proxy);
     }
     let client = builder.build()?;
     Ok(client)
 }
 
 /// Build a reqwest client with proxy if env var is set
+///
+/// Only connecting has a timeout. Callers have to limit the rest of the request.
 fn build_proxy_async_client(redirect: Policy) -> Result<reqwest::Client, Error> {
     let mut builder = reqwest::Client::builder().redirect(redirect);
     if disable_http_timeouts() {
-        debug!("HTTP timeouts disabled; async client already uses no timeout by default");
+        debug!("HTTP timeouts disabled for async client");
+    } else {
+        builder = builder.connect_timeout(CONNECT_TIMEOUT);
     }
-    if let Some(proxy) = https_proxy() {
-        builder = builder.proxy(reqwest::Proxy::https(&proxy).unwrap());
+    if let Some(proxy) = https_proxy()? {
+        builder = builder.proxy(proxy);
     }
     let client = builder.build()?;
     Ok(client)
@@ -141,134 +156,196 @@ fn finish_download_progress_bar(bar: indicatif::ProgressBar, message: String) {
     }
 }
 
+/// Timeout and retry settings of a download.
+struct DownloadPolicy {
+    /// Longest time to wait for the server to send response headers or more data.
+    ///
+    /// There is no limit for the whole download, since slow downloads can take long.
+    stall_timeout: Option<Duration>,
+    max_retries: u32,
+    /// Delay before the first retry, doubled for each further retry up to `max_delay`.
+    base_delay: Duration,
+    max_delay: Duration,
+    /// Upper bound for the delay requested by the server in `Retry-After`.
+    max_retry_after: Duration,
+}
+
+impl DownloadPolicy {
+    fn new(disable_timeouts: bool) -> Self {
+        Self {
+            stall_timeout: (!disable_timeouts).then_some(Duration::from_secs(30)),
+            max_retries: 10,
+            base_delay: Duration::from_millis(500),
+            max_delay: Duration::from_secs(8),
+            max_retry_after: Duration::from_secs(30),
+        }
+    }
+
+    /// Returns the delay before the given retry, counting from 1.
+    fn retry_delay(&self, retry: u32, retry_after: Option<Duration>) -> Duration {
+        let backoff = self
+            .base_delay
+            .saturating_mul(2u32.saturating_pow(retry - 1))
+            .min(self.max_delay);
+        backoff.max(retry_after.unwrap_or_default().min(self.max_retry_after))
+    }
+}
+
+/// Runs a network operation, failing if it takes longer than `stall_timeout`.
+///
+/// `reqwest` has a read timeout too, but it also fails when data has arrived in time and
+/// reading it was delayed, e.g. by another installer blocking the runtime.
+async fn with_stall_timeout<T>(
+    stall_timeout: Option<Duration>,
+    operation: impl Future<Output = reqwest::Result<T>>,
+) -> Result<T, RetryError<Error>> {
+    let result = match stall_timeout {
+        Some(limit) => tokio::time::timeout(limit, operation).await.map_err(|_| {
+            RetryError::transient(Error::HttpError(format!("no data received for {limit:?}")))
+        })?,
+        None => operation.await,
+    };
+    result.map_err(|err| {
+        if err.is_builder() || err.is_redirect() {
+            RetryError::permanent(err.into())
+        } else {
+            RetryError::transient(err.into())
+        }
+    })
+}
+
+/// Converts an unsuccessful HTTP status into an error, transient if retrying may help.
+fn http_status_error(response: &reqwest::Response) -> RetryError<Error> {
+    let status = response.status();
+    let err = Error::HttpError(status.to_string());
+    if !status.is_server_error()
+        && status != StatusCode::REQUEST_TIMEOUT
+        && status != StatusCode::TOO_MANY_REQUESTS
+    {
+        return RetryError::permanent(err);
+    }
+    let retry_after = response
+        .headers()
+        .get(header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok()?.trim().parse().ok())
+        .map(Duration::from_secs);
+    RetryError::Transient { err, retry_after }
+}
+
+/// Downloads a file, resuming a partial download and retrying transient failures.
 async fn download_file_with_resume(
     url: &str,
     file_name: &str,
     destination: &Path,
+    policy: &DownloadPolicy,
 ) -> Result<(), Error> {
-    const MAX_DOWNLOAD_RETRIES: usize = 10;
-
     let client = build_proxy_async_client(Policy::default())?;
+    let bar = create_download_progress_bar(file_name, None);
+
+    let mut retries = 0;
+    loop {
+        let result = download_attempt(
+            &client,
+            url,
+            file_name,
+            destination,
+            policy.stall_timeout,
+            &bar,
+        )
+        .await;
+        match result {
+            Ok(()) => {
+                finish_download_progress_bar(bar, format!("{file_name} download complete"));
+                return Ok(());
+            }
+            Err(RetryError::Transient { err, retry_after }) if retries < policy.max_retries => {
+                retries += 1;
+                let delay = policy.retry_delay(retries, retry_after);
+                warn!(
+                    "Download of '{file_name}' failed, retrying in {delay:?} ({retries}/{}): {err}",
+                    policy.max_retries
+                );
+                tokio::time::sleep(delay).await;
+            }
+            Err(RetryError::Transient { err, .. } | RetryError::Permanent(err)) => {
+                finish_download_progress_bar(bar, format!("{file_name} download failed"));
+                return Err(err);
+            }
+        }
+    }
+}
+
+/// Downloads the part of a file that `destination` doesn't contain yet.
+async fn download_attempt(
+    client: &reqwest::Client,
+    url: &str,
+    file_name: &str,
+    destination: &Path,
+    stall_timeout: Option<Duration>,
+    bar: &indicatif::ProgressBar,
+) -> Result<(), RetryError<Error>> {
+    let permanent = |err: std::io::Error| RetryError::permanent(Error::from(err));
+
     let mut downloaded = destination
         .metadata()
         .map(|metadata| metadata.len())
         .unwrap_or(0);
-    let bar = create_download_progress_bar(file_name, None);
-    if downloaded > 0 {
+    let response = loop {
         bar.set_position(downloaded);
-        info!("Found partial download for '{file_name}', resuming from byte {downloaded}");
-    }
-
-    let mut retries = 0;
-    loop {
         let mut request = client.get(url);
         if downloaded > 0 {
+            info!("Found partial download for '{file_name}', resuming from byte {downloaded}");
             request = request.header(header::RANGE, format!("bytes={downloaded}-"));
         }
 
-        let response = match request.send().await {
-            Ok(response) => response,
-            Err(err) if retries < MAX_DOWNLOAD_RETRIES => {
-                retries += 1;
-                warn!(
-                    "Download of '{file_name}' failed before receiving data, retrying ({retries}/{MAX_DOWNLOAD_RETRIES}): {err}"
-                );
-                continue;
-            }
-            Err(err) => {
-                finish_download_progress_bar(bar, format!("{file_name} download failed"));
-                return Err(err.into());
-            }
-        };
-
+        let response = with_stall_timeout(stall_timeout, request.send()).await?;
         match response.status() {
-            status if downloaded == 0 && status.is_success() => {}
-            reqwest::StatusCode::PARTIAL_CONTENT if downloaded > 0 => {}
-            reqwest::StatusCode::RANGE_NOT_SATISFIABLE if downloaded > 0 => {
+            status if downloaded == 0 && status.is_success() => break response,
+            StatusCode::PARTIAL_CONTENT if downloaded > 0 => break response,
+            StatusCode::RANGE_NOT_SATISFIABLE if downloaded > 0 => {
                 warn!(
                     "Partial download for '{file_name}' can no longer be resumed, restarting from scratch"
                 );
-                remove_file(destination)?;
-                downloaded = 0;
-                bar.set_position(0);
-                continue;
             }
             status if downloaded > 0 && status.is_success() => {
                 warn!("Server ignored resume request for '{file_name}', restarting from scratch");
-                remove_file(destination)?;
-                downloaded = 0;
-                bar.set_position(0);
-                continue;
             }
-            status => {
-                finish_download_progress_bar(bar, format!("{file_name} download failed"));
-                return Err(Error::HttpError(status.to_string()));
-            }
+            _ => return Err(http_status_error(&response)),
         }
+        remove_file(destination).map_err(permanent)?;
+        downloaded = 0;
+    };
 
-        let total_len = if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
-            response
-                .content_length()
-                .map(|remaining| remaining + downloaded)
-        } else {
-            response.content_length()
-        };
-        if let Some(total_len) = total_len {
-            bar.set_length(total_len);
+    let total_len = response
+        .content_length()
+        .map(|remaining| remaining + downloaded);
+    if let Some(total_len) = total_len {
+        bar.set_length(total_len);
+    }
+
+    let mut output = OpenOptions::new()
+        .create(true)
+        .append(downloaded > 0)
+        .truncate(downloaded == 0)
+        .write(true)
+        .open(destination)
+        .map_err(permanent)?;
+
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = with_stall_timeout(stall_timeout, stream.try_next()).await? {
+        output.write_all(&chunk).map_err(permanent)?;
+        downloaded += chunk.len() as u64;
+        bar.set_position(downloaded);
+    }
+    output.flush().map_err(permanent)?;
+
+    match total_len {
+        Some(total_len) if downloaded < total_len => {
+            Err(RetryError::transient(Error::HttpError(format!(
+                "Incomplete download for '{file_name}': received {downloaded} of {total_len} bytes"
+            ))))
         }
-
-        let mut output = OpenOptions::new()
-            .create(true)
-            .append(downloaded > 0)
-            .truncate(downloaded == 0)
-            .write(true)
-            .open(destination)?;
-
-        let mut stream = response.bytes_stream();
-        let mut completed = true;
-        while let Some(chunk_result) = stream.next().await {
-            match chunk_result {
-                Ok(chunk) => {
-                    output.write_all(&chunk)?;
-                    downloaded += chunk.len() as u64;
-                    bar.set_position(downloaded);
-                }
-                Err(err) if retries < MAX_DOWNLOAD_RETRIES => {
-                    retries += 1;
-                    completed = false;
-                    warn!(
-                        "Download of '{file_name}' was interrupted at byte {downloaded}, retrying ({retries}/{MAX_DOWNLOAD_RETRIES}): {err}"
-                    );
-                    break;
-                }
-                Err(err) => {
-                    finish_download_progress_bar(bar, format!("{file_name} download failed"));
-                    return Err(err.into());
-                }
-            }
-        }
-        output.flush()?;
-
-        if completed {
-            if let Some(total_len) = total_len
-                && downloaded < total_len
-            {
-                if retries < MAX_DOWNLOAD_RETRIES {
-                    retries += 1;
-                    warn!(
-                        "Download of '{file_name}' ended early at byte {downloaded}/{total_len}, retrying ({retries}/{MAX_DOWNLOAD_RETRIES})"
-                    );
-                    continue;
-                }
-                finish_download_progress_bar(bar, format!("{file_name} download failed"));
-                return Err(Error::HttpError(format!(
-                    "Incomplete download for '{file_name}': received {downloaded} of {total_len} bytes"
-                )));
-            }
-
-            finish_download_progress_bar(bar, format!("{file_name} download complete"));
-            return Ok(());
-        }
+        _ => Ok(()),
     }
 }
 
@@ -392,7 +469,8 @@ pub async fn download_file(
         remove_file(&file_path)?;
     }
 
-    download_file_with_resume(&url, file_name, &partial_file_path).await?;
+    let policy = DownloadPolicy::new(disable_http_timeouts());
+    download_file_with_resume(&url, file_name, &partial_file_path, &policy).await?;
 
     if uncompress {
         extract_downloaded_file(file_name, &partial_file_path, output_directory, strip)?;
@@ -414,15 +492,20 @@ async fn install_all(
         tasks.spawn(async move {
             let retry_strategy = FixedInterval::from_millis(50).take(3);
             Retry::spawn(retry_strategy, || async {
-                let res = app.install().await;
-                if let Err(ref err) = res {
-                    warn!(
-                        "Installation for '{}' failed, retrying. Error: {}",
-                        app.name(),
-                        err
-                    );
-                }
-                res.map_err(RetryError::transient)
+                app.install().await.map_err(|err| match err {
+                    // Downloads have already retried these errors if it made sense.
+                    Error::HttpError(_) | Error::RewquestError(_) | Error::InvalidProxy(_) => {
+                        warn!("Installation for '{}' failed. Error: {err}", app.name());
+                        RetryError::permanent(err)
+                    }
+                    _ => {
+                        warn!(
+                            "Installation for '{}' failed, retrying. Error: {err}",
+                            app.name()
+                        );
+                        RetryError::transient(err)
+                    }
+                })
             })
             .await
         });
@@ -650,7 +733,7 @@ pub async fn github_latest_release_tag(repository: &str) -> Result<String, Error
     // Only retry transient failures, like in `github_query`.
     let response = Retry::spawn(FixedInterval::from_millis(100).take(5), || async {
         let mut request = client.get(&url);
-        // Unlike the blocking client, the async client has no default timeout.
+        // Unlike the blocking client, the async client has no default request timeout.
         if !disable_http_timeouts() {
             request = request.timeout(Duration::from_secs(30));
         }
@@ -837,41 +920,394 @@ mod tests {
         ));
     }
 
+    const STALL_TIMEOUT: Duration = Duration::from_millis(500);
+
+    fn test_policy() -> DownloadPolicy {
+        DownloadPolicy {
+            stall_timeout: Some(STALL_TIMEOUT),
+            max_retries: 3,
+            base_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(4),
+            max_retry_after: Duration::from_millis(50),
+        }
+    }
+
+    /// Response of the test server to one request.
+    #[derive(Clone, Copy, Default)]
+    struct Reply {
+        /// Status line without the HTTP version, and additional headers.
+        head: &'static str,
+        content_length: usize,
+        body: &'static str,
+        /// Wait before each byte of the body.
+        byte_delay: Duration,
+        /// Keep the connection open without sending anything after the body.
+        stall: bool,
+    }
+
+    /// Sends one reply per connection, repeating the last one, and records the requests.
+    async fn test_server(
+        replies: Vec<Reply>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        tokio::spawn(async move {
+            let last = *replies.last().unwrap();
+            let mut replies = replies.into_iter();
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let reply = replies.next().unwrap_or(last);
+                let recorded = recorded.clone();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(stream.read_u8().await.unwrap());
+                    }
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8(request).unwrap().to_lowercase());
+
+                    let head = format!(
+                        "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        reply.head, reply.content_length
+                    );
+                    stream.write_all(head.as_bytes()).await.unwrap();
+                    for byte in reply.body.bytes() {
+                        tokio::time::sleep(reply.byte_delay).await;
+                        stream.write_all(&[byte]).await.unwrap();
+                    }
+                    if reply.stall {
+                        std::future::pending::<()>().await;
+                    }
+                });
+            }
+        });
+        (url, requests)
+    }
+
+    /// Downloads from a test server, returning the result, file content and requests.
+    async fn test_download(
+        policy: &DownloadPolicy,
+        replies: Vec<Reply>,
+    ) -> (Result<(), Error>, String, Vec<String>) {
+        let (url, requests) = test_server(replies).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.part");
+        let result = tokio::time::timeout(
+            Duration::from_secs(20),
+            download_file_with_resume(&url, "file", &path, policy),
+        )
+        .await
+        .expect("download must not hang");
+        let content = std::fs::read_to_string(&path).unwrap_or_default();
+        let requests = requests.lock().unwrap().clone();
+        (result, content, requests)
+    }
+
+    const COMPLETE: Reply = Reply {
+        head: "200 OK",
+        content_length: 11,
+        body: "hello world",
+        byte_delay: Duration::ZERO,
+        stall: false,
+    };
+    const REMAINING: Reply = Reply {
+        head: "206 Partial Content\r\nContent-Range: bytes 5-10/11",
+        content_length: 6,
+        body: " world",
+        ..COMPLETE
+    };
+
+    #[tokio::test]
+    async fn stalled_and_interrupted_downloads_are_resumed() {
+        for stall in [true, false] {
+            let partial = Reply {
+                body: "hello",
+                stall,
+                ..COMPLETE
+            };
+            let (result, content, requests) =
+                test_download(&test_policy(), vec![partial, REMAINING]).await;
+            result.unwrap();
+            assert_eq!(content, "hello world");
+            assert!(!requests[0].contains("range:"), "{requests:?}");
+            assert!(requests[1].contains("range: bytes=5-\r\n"), "{requests:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_downloads_are_not_interrupted() {
+        let slow = Reply {
+            byte_delay: STALL_TIMEOUT / 6,
+            ..COMPLETE
+        };
+        let (result, content, requests) = test_download(&test_policy(), vec![slow]).await;
+        result.unwrap();
+        assert_eq!(content, "hello world");
+        assert_eq!(requests.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn disabled_timeouts_wait_for_stalled_downloads() {
+        assert!(DownloadPolicy::new(false).stall_timeout.is_some());
+        let policy = DownloadPolicy {
+            stall_timeout: DownloadPolicy::new(true).stall_timeout,
+            ..test_policy()
+        };
+        let (url, requests) = test_server(vec![Reply {
+            body: "hello",
+            stall: true,
+            ..COMPLETE
+        }])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let result = tokio::time::timeout(
+            STALL_TIMEOUT * 2,
+            download_file_with_resume(&url, "file", &dir.path().join("file.part"), &policy),
+        )
+        .await;
+        assert!(result.is_err(), "the download must still be waiting");
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn transient_http_errors_are_retried() {
+        for head in [
+            "500 Internal Server Error",
+            "503 Service Unavailable",
+            "408 Request Timeout",
+            "429 Too Many Requests",
+        ] {
+            let error = Reply {
+                head,
+                ..Default::default()
+            };
+            let (result, content, requests) =
+                test_download(&test_policy(), vec![error, error, COMPLETE]).await;
+            result.unwrap();
+            assert_eq!(content, "hello world");
+            assert_eq!(requests.len(), 3, "{head}");
+
+            let (result, _, requests) = test_download(&test_policy(), vec![error]).await;
+            assert!(matches!(result, Err(Error::HttpError(err)) if err == head));
+            assert_eq!(requests.len(), 4, "{head}");
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_after_is_honoured_up_to_the_limit() {
+        let policy = DownloadPolicy {
+            max_retry_after: STALL_TIMEOUT,
+            ..test_policy()
+        };
+        let rate_limited = Reply {
+            head: "429 Too Many Requests\r\nRetry-After: 3600",
+            ..Default::default()
+        };
+        let start = std::time::Instant::now();
+        let (result, _, requests) = test_download(&policy, vec![rate_limited, COMPLETE]).await;
+        result.unwrap();
+        assert!(start.elapsed() >= STALL_TIMEOUT);
+        assert_eq!(requests.len(), 2);
+    }
+
     #[test]
-    fn proxy_logging_does_not_disclose_credentials() {
-        const PROXY: &str = "http://test-user:test-password@localhost:1234";
-        const CHILD_ENV: &str = "ESPUP_TEST_PROXY_LOG_CHILD";
-        if std::env::var_os(CHILD_ENV).is_some() {
-            crate::logging::initialize_logger("info");
-            assert_eq!(https_proxy().as_deref(), Some(PROXY));
-            return;
+    fn retry_delays_grow_and_are_bounded() {
+        let policy = DownloadPolicy::new(false);
+        let delays: Vec<_> = (1..=policy.max_retries)
+            .map(|retry| policy.retry_delay(retry, None).as_millis())
+            .collect();
+        assert_eq!(
+            delays,
+            [500, 1000, 2000, 4000, 8000, 8000, 8000, 8000, 8000, 8000]
+        );
+        for (retry_after, delay) in [(0, 4), (20, 20), (3600, 30)] {
+            assert_eq!(
+                policy.retry_delay(4, Some(Duration::from_secs(retry_after))),
+                Duration::from_secs(delay)
+            );
+        }
+    }
+
+    /// Downloads a file with the default policy.
+    struct DownloadInstaller {
+        url: String,
+        directory: tempfile::TempDir,
+    }
+
+    #[async_trait]
+    impl Installable for DownloadInstaller {
+        async fn install(&self) -> Result<Vec<String>, Error> {
+            let directory = self.directory.path().to_str().unwrap();
+            download_file(self.url.clone(), "file", directory, false, false).await?;
+            Ok(vec![])
         }
 
-        // Isolate both the global logger and environment from parallel unit tests.
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        fn name(&self) -> String {
+            "download".into()
+        }
+    }
+
+    #[tokio::test]
+    async fn permanent_http_errors_are_not_retried() {
+        for head in ["404 Not Found", "403 Forbidden"] {
+            let (url, requests) = test_server(vec![Reply {
+                head,
+                ..Default::default()
+            }])
+            .await;
+            let installer = DownloadInstaller {
+                url,
+                directory: tempfile::tempdir().unwrap(),
+            };
+            let result = install_all(vec![Box::new(installer)]).await;
+            assert!(matches!(result, Err(Error::HttpError(err)) if err == head));
+            assert_eq!(requests.lock().unwrap().len(), 1, "{head}");
+        }
+    }
+
+    /// Runs the calling test again in a child process with only the given proxy variables.
+    ///
+    /// This isolates the global logger and environment from parallel tests. Returns the
+    /// child's output, or `None` in the child.
+    fn run_in_child(test: &str, proxy_env: &[(&str, &str)]) -> Option<String> {
+        const CHILD_ENV: &str = "ESPUP_TEST_PROXY_CHILD";
+        if env::var_os(CHILD_ENV).is_some() {
+            crate::logging::initialize_logger("debug");
+            return None;
+        }
+
+        let mut command = std::process::Command::new(env::current_exe().unwrap());
+        for name in ["https_proxy", "http_proxy", "all_proxy", "no_proxy"] {
+            command.env_remove(name).env_remove(name.to_uppercase());
+        }
+        let output = command
             .args([
                 "--exact",
-                "toolchain::tests::proxy_logging_does_not_disclose_credentials",
+                &format!("toolchain::tests::{test}"),
                 "--nocapture",
             ])
             .env(CHILD_ENV, "1")
-            .env("https_proxy", PROXY)
-            .env("RUST_LOG", "info")
+            .env("RUST_LOG", "debug")
+            .envs(proxy_env.iter().copied())
             .output()
             .unwrap();
-        assert!(output.status.success());
         let logs = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        assert!(output.status.success(), "{proxy_env:?}: {logs}");
+        assert!(logs.contains("1 passed"), "{proxy_env:?}: {logs}");
+        Some(logs)
+    }
+
+    fn assert_no_credentials(logs: &str) {
+        for secret in ["test-user", "test-password", "dGVzdC11c2Vy"] {
+            assert!(!logs.contains(secret), "{logs}");
+        }
+    }
+
+    #[test]
+    fn proxy_logging_does_not_disclose_credentials() {
+        const PROXY: &str = "http://test-user:test-password@localhost:1234";
+        let Some(logs) = run_in_child(
+            "proxy_logging_does_not_disclose_credentials",
+            &[("https_proxy", PROXY)],
+        ) else {
+            assert!(https_proxy().unwrap().is_some());
+            return;
+        };
         assert!(
-            logs.contains("Using HTTPS proxy from environment variable https_proxy"),
+            logs.contains("Found HTTPS proxy in environment variable https_proxy"),
             "{logs}"
         );
-        assert!(!logs.contains("test-user"), "{logs}");
-        assert!(!logs.contains("test-password"), "{logs}");
-        assert!(!logs.contains(PROXY), "{logs}");
+        assert_no_credentials(&logs);
+    }
+
+    #[test]
+    fn empty_proxy_variables_are_ignored() {
+        for proxy_env in [
+            [("https_proxy", ""), ("HTTPS_PROXY", "")],
+            [("all_proxy", ""), ("ALL_PROXY", "")],
+        ] {
+            if run_in_child("empty_proxy_variables_are_ignored", &proxy_env).is_none() {
+                assert!(https_proxy().unwrap().is_none());
+                build_proxy_blocking_client().unwrap();
+                build_proxy_async_client(Policy::none()).unwrap();
+                return;
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_proxy_returns_an_error_without_credentials() {
+        let Some(logs) = run_in_child(
+            "malformed_proxy_returns_an_error_without_credentials",
+            &[("https_proxy", "http://test-user:test-password@[bad")],
+        ) else {
+            for err in [
+                build_proxy_blocking_client().unwrap_err(),
+                build_proxy_async_client(Policy::none()).unwrap_err(),
+            ] {
+                assert!(matches!(err, Error::InvalidProxy("https_proxy")));
+                println!("{err} {err:?}");
+            }
+            return;
+        };
+        assert_no_credentials(&logs);
+    }
+
+    #[test]
+    fn no_proxy_bypasses_the_proxy() {
+        use std::io::Read;
+
+        // The proxy records the request and closes the connection.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, requests) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut buffer = [0; 1024];
+                let len = stream.unwrap().read(&mut buffer).unwrap();
+                sender
+                    .send(String::from_utf8_lossy(&buffer[..len]).to_lowercase())
+                    .unwrap();
+            }
+        });
+
+        // Unescaped characters in the password must not disable the proxy.
+        let proxy = format!("http://test-user:test^password@{address}");
+        for (no_proxy, uses_proxy) in [
+            ("", true),
+            ("example.com", true),
+            ("*", false),
+            ("example.com,localhost", false),
+        ] {
+            let Some(logs) = run_in_child(
+                "no_proxy_bypasses_the_proxy",
+                &[("https_proxy", &proxy), ("NO_PROXY", no_proxy)],
+            ) else {
+                // Nothing listens on port 1, so this fails with and without the proxy.
+                let client = build_proxy_blocking_client().unwrap();
+                client.get("https://localhost:1/").send().unwrap_err();
+                return;
+            };
+            assert_no_credentials(&logs);
+            let request = requests.try_iter().last();
+            assert_eq!(request.is_some(), uses_proxy, "NO_PROXY={no_proxy}");
+            if let Some(request) = request {
+                assert!(request.starts_with("connect localhost:1 "), "{request}");
+                // Lowercase Base64 of `test-user:test^password`.
+                let credentials = "basic dgvzdc11c2vyonrlc3recgfzc3dvcmq=";
+                assert!(request.contains(credentials), "{request}");
+            }
+        }
     }
 
     fn write_zip(path: &Path, name: &str) {
