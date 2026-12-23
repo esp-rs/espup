@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fix `uninstall` keeping the Xtensa Rust files of toolchains whose name contains a component name, such as `my-xtensa-esp-elf` (#620)
 - Fix `install` emptying an existing export file, and asking to source it, when there is nothing to export, such as for RISC-V only targets (#622)
 - Fix `uninstall` removing `~/.espup/esp-clang` when it points to another toolchain (#622)
+- Fix `install` and `update` replacing a `~/.espup/esp-clang` link that works and points to another toolchain (#622)
 
 ### Changed
 
