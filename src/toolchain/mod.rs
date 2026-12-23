@@ -3,7 +3,7 @@
 #[cfg(windows)]
 use crate::env::set_env;
 use crate::{
-    cli::InstallOpts,
+    cli::{InstallOpts, UpdateOpts},
     env::{create_export_file, get_export_file, print_post_install_msg},
     error::Error,
     host_triple::get_host_triple,
@@ -37,6 +37,7 @@ use zip::ZipArchive;
 
 pub mod gcc;
 pub mod llvm;
+mod prune;
 pub mod rust;
 #[cfg(any(windows, test))]
 mod version_marker;
@@ -59,6 +60,18 @@ pub trait Installable {
     async fn install(&self) -> Result<Vec<String>, Error>;
     /// Returns the name of the toolchain being installeds
     fn name(&self) -> String;
+    /// Returns the installation directory, if it only contains one version and `update` can remove
+    /// the other versions next to it.
+    fn versioned_path(&self) -> Option<PathBuf> {
+        None
+    }
+}
+
+/// Result of a successful installation.
+struct Installed {
+    export_file: PathBuf,
+    /// Directories of the installed versions, see [`Installable::versioned_path`].
+    versioned_paths: Vec<PathBuf>,
 }
 
 /// Get https proxy from environment variables(if any)
@@ -437,7 +450,29 @@ async fn install_all(
 }
 
 /// Installs or updates the Espressif Rust ecosystem.
+///
+/// Never removes other GCC or LLVM versions, see [`update`].
 pub async fn install(args: InstallOpts, install_mode: InstallMode) -> Result<()> {
+    install_components(args, install_mode).await?;
+    Ok(())
+}
+
+/// Updates the Rust for ESP chips environment
+///
+/// Once everything is updated, removes the other versions of the updated GCC and LLVM toolchains
+/// unless `keep_old_versions` is set.
+pub async fn update(args: UpdateOpts) -> Result<()> {
+    let toolchain_dir = get_toolchain_path(&args.install.name)?;
+    let installed = install_components(args.install, InstallMode::Update).await?;
+    if !args.keep_old_versions
+        && prune::remove_replaced_versions(&toolchain_dir, &installed.versioned_paths)
+    {
+        prune::print_removed_versions_msg(&installed.export_file);
+    }
+    Ok(())
+}
+
+async fn install_components(args: InstallOpts, install_mode: InstallMode) -> Result<Installed> {
     let toolchain_dir = get_toolchain_path(&args.name)?;
     set_disable_http_timeouts(args.disable_timeouts);
     if args.disable_timeouts {
@@ -560,6 +595,10 @@ pub async fn install(args: InstallOpts, install_mode: InstallMode) -> Result<()>
         }
     }
 
+    let versioned_paths = to_install
+        .iter()
+        .filter_map(|component| component.versioned_path())
+        .collect();
     let exports = install_all(to_install).await?;
 
     create_export_file(&export_file, &exports)?;
@@ -571,7 +610,10 @@ pub async fn install(args: InstallOpts, install_mode: InstallMode) -> Result<()>
     }
 
     print_post_install_msg(&export_file)?;
-    Ok(())
+    Ok(Installed {
+        export_file,
+        versioned_paths,
+    })
 }
 
 /// Queries the GitHub API and returns the JSON response.

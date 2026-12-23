@@ -67,6 +67,17 @@ pub struct InstallOpts {
 }
 
 #[derive(Debug, Parser)]
+pub struct UpdateOpts {
+    #[command(flatten)]
+    pub install: InstallOpts,
+    /// Keeps the GCC and LLVM versions replaced by the update.
+    ///
+    /// By default, once the update succeeds, the other versions of the updated GCC and LLVM toolchains are removed. This option has no effect on Windows, where versions share a directory.
+    #[arg(long)]
+    pub keep_old_versions: bool,
+}
+
+#[derive(Debug, Parser)]
 pub struct UninstallOpts {
     /// Verbosity level of the logs.
     #[arg(short = 'l', long, default_value = "info", value_parser = ["debug", "info", "warn", "error"])]
@@ -81,7 +92,7 @@ pub struct UninstallOpts {
 
 #[cfg(test)]
 mod tests {
-    use super::{InstallOpts, UninstallOpts};
+    use super::{InstallOpts, UninstallOpts, UpdateOpts};
     use clap::Parser;
 
     #[test]
@@ -157,6 +168,20 @@ mod tests {
                 .crosstool_toolchain_version
                 .as_deref(),
             Some(version)
+        );
+    }
+
+    #[test]
+    fn only_update_accepts_keep_old_versions() {
+        let args = ["espup", "--name", "other", "--keep-old-versions"];
+        assert!(InstallOpts::try_parse_from(args).is_err());
+        let opts = UpdateOpts::try_parse_from(args).unwrap();
+        assert!(opts.keep_old_versions);
+        assert_eq!(opts.install.name, "other");
+        assert!(
+            !UpdateOpts::try_parse_from(["espup"])
+                .unwrap()
+                .keep_old_versions
         );
     }
 
