@@ -156,6 +156,12 @@ impl Installable for Gcc {
     fn name(&self) -> String {
         format!("GCC ({})", self.arch)
     }
+
+    // Windows versions share a directory.
+    #[cfg(unix)]
+    fn versioned_path(&self) -> Option<PathBuf> {
+        Some(self.path.clone())
+    }
 }
 
 #[cfg(all(test, unix))]

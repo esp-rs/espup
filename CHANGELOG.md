@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Add `--keep-old-versions` to `update` to keep the replaced GCC and LLVM versions (#624)
 
 ### Fixed
 - Fix slow shell startup by no longer checking `crates.io` for updates in the `completion` subcommand (#609)
@@ -17,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fix `install` and `update` failing when the GitHub API rate limit is exhausted by resolving the latest Xtensa Rust version without the GitHub API (#617)
 
 ### Changed
+- On Unix, `update` removes the other versions of the GCC and LLVM toolchains it updates. If you copied the content of `export-esp.sh` to your shell profile, source the file instead (#624)
 
 ### Removed
 

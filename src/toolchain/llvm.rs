@@ -530,4 +530,10 @@ impl Installable for Llvm {
     fn name(&self) -> String {
         "LLVM".to_string()
     }
+
+    // Windows versions share a directory.
+    #[cfg(unix)]
+    fn versioned_path(&self) -> Option<PathBuf> {
+        Some(self.path.clone())
+    }
 }

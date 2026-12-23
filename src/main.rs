@@ -1,6 +1,6 @@
 use clap::{CommandFactory, Parser};
 use espup::{
-    cli::{CompletionsOpts, InstallOpts, UninstallOpts},
+    cli::{CompletionsOpts, InstallOpts, UninstallOpts, UpdateOpts},
     logging::initialize_logger,
     toolchain::{
         InstallMode,
@@ -9,6 +9,7 @@ use espup::{
         llvm::Llvm,
         remove_dir,
         rust::{XtensaRust, get_toolchain_path},
+        update as toolchain_update,
     },
     update::check_for_update,
 };
@@ -33,7 +34,7 @@ pub enum SubCommand {
     /// Uninstalls Espressif Rust ecosystem.
     Uninstall(UninstallOpts),
     /// Updates Xtensa Rust toolchain.
-    Update(Box<InstallOpts>),
+    Update(Box<UpdateOpts>),
 }
 
 /// Updates Xtensa Rust toolchain.
@@ -50,12 +51,21 @@ async fn completions(args: CompletionsOpts) -> Result<()> {
     Ok(())
 }
 
-/// Installs or updates the Rust for ESP chips environment
-async fn install(args: InstallOpts, install_mode: InstallMode) -> Result<()> {
+/// Installs the Rust for ESP chips environment
+async fn install(args: InstallOpts) -> Result<()> {
     initialize_logger(&args.log_level);
     check_for_update(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
 
-    toolchain_install(args, install_mode).await?;
+    toolchain_install(args, InstallMode::Install).await?;
+    Ok(())
+}
+
+/// Updates the Rust for ESP chips environment
+async fn update(args: UpdateOpts) -> Result<()> {
+    initialize_logger(&args.install.log_level);
+    check_for_update(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+
+    toolchain_update(args).await?;
     Ok(())
 }
 
@@ -85,8 +95,8 @@ async fn uninstall(args: UninstallOpts) -> Result<()> {
 async fn main() -> Result<()> {
     match Cli::parse().subcommand {
         SubCommand::Completions(args) => completions(args).await,
-        SubCommand::Install(args) => install(*args, InstallMode::Install).await,
-        SubCommand::Update(args) => install(*args, InstallMode::Update).await,
+        SubCommand::Install(args) => install(*args).await,
+        SubCommand::Update(args) => update(*args).await,
         SubCommand::Uninstall(args) => uninstall(args).await,
     }
 }
