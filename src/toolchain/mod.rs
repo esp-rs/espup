@@ -35,6 +35,7 @@ use tokio_stream::StreamExt;
 use xz2::read::XzDecoder;
 use zip::ZipArchive;
 
+mod exports;
 pub mod gcc;
 pub mod llvm;
 pub mod rust;
@@ -561,6 +562,11 @@ pub async fn install(args: InstallOpts, install_mode: InstallMode) -> Result<()>
     }
 
     let exports = install_all(to_install).await?;
+    let exports = [
+        exports::kept_exports(&export_file, &toolchain_dir, &exports),
+        exports,
+    ]
+    .concat();
 
     create_export_file(&export_file, &exports)?;
     #[cfg(windows)]

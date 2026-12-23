@@ -52,6 +52,14 @@ impl Gcc {
         }
     }
 
+    /// Gets the line of the export file for this installation.
+    pub(super) fn export(&self) -> String {
+        match std::cfg!(windows) {
+            true => format!("$Env:PATH = \"{};\" + $Env:PATH", self.get_bin_path()),
+            false => format!("export PATH=\"{}:$PATH\"", self.get_bin_path()),
+        }
+    }
+
     /// Create a new instance with default values and proper toolchain name.
     pub fn new(
         arch: &str,
@@ -129,14 +137,9 @@ impl Installable for Gcc {
             #[cfg(windows)]
             marker.complete(&self.release_version)?;
         }
-        let mut exports: Vec<String> = Vec::new();
 
         #[cfg(windows)]
         if cfg!(windows) {
-            exports.push(format!(
-                "$Env:PATH = \"{};\" + $Env:PATH",
-                self.get_bin_path()
-            ));
             if self.arch == RISCV_GCC {
                 unsafe {
                     env::set_var("RISCV_GCC", self.get_bin_path());
@@ -147,10 +150,8 @@ impl Installable for Gcc {
                 }
             }
         }
-        #[cfg(unix)]
-        exports.push(format!("export PATH=\"{}:$PATH\"", self.get_bin_path()));
 
-        Ok(exports)
+        Ok(vec![self.export()])
     }
 
     fn name(&self) -> String {
