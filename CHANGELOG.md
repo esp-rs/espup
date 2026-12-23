@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fix RUSTSEC-2026-0594 by updating `cookie` to 0.18.4 (#616)
 - Fix RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659 by updating `serde_json` to 1.0.157 (#616)
 - Fix `install` and `update` failing when the GitHub API rate limit is exhausted by resolving the latest Xtensa Rust version without the GitHub API (#617)
+- Accept whitespace around the commas of `--targets`, and only treat `all` as a complete item, so `-t small` no longer installs every target (#625)
+- Fix panic on Xtensa Rust versions with components above 255 and on release tags in other formats (#625)
+- Warn that `-r/--esp-riscv-gcc` is ignored when `-s/--std` is used (#625)
+- Give an explicit `-l/--log-level` precedence over `RUST_LOG` (#625)
+- Warn instead of reporting success when the toolchain to uninstall doesn't exist (#625)
 
 ### Changed
 
