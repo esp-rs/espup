@@ -183,7 +183,7 @@ pub fn print_post_install_msg(export_file: &Path) -> Result<(), Error> {
     #[cfg(unix)]
     if cfg!(unix) {
         println!(
-            "\n\tTo get started, you need to set up some environment variables by running: '. {}'",
+            "\n\tTo get started, you need to set up some environment variables by running: '. \"{}\"'",
             export_file.display()
         );
         println!(

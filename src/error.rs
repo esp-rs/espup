@@ -2,6 +2,15 @@
 
 #[derive(Debug, miette::Diagnostic, thiserror::Error)]
 pub enum Error {
+    /// An external command failed. `error` is the operation that needed it.
+    #[diagnostic(forward(error))]
+    #[error("{error} ({status}):\n{output}")]
+    CommandFailed {
+        error: Box<Error>,
+        status: std::process::ExitStatus,
+        output: String,
+    },
+
     #[diagnostic(code(espup::toolchain::create_directory))]
     #[error("Creating directory '{0}' failed")]
     CreateDirectory(String),
