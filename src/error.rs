@@ -113,6 +113,10 @@ pub enum Error {
     #[error("Target '{0}' is not supported")]
     UnsupportedTarget(String),
 
+    #[diagnostic(code(espup::env::unsupported_windows_path))]
+    #[error("Not modifying the user `Path` in the registry (HKEY_CURRENT_USER\\Environment): {0}")]
+    UnsupportedWindowsPath(String),
+
     #[diagnostic(code(espup::toolchain::rust::rust))]
     #[error("Failed to install 'rust' component of Xtensa Rust")]
     XtensaRust,
