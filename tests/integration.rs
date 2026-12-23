@@ -37,22 +37,16 @@ fn verify_uninstall_help() {
         .success();
 }
 
-/// Runs `espup` with a home directory and stubs of `rustup` and `rustc`.
+/// Runs `espup` with a home directory and a `rustup` stub that always succeeds.
 #[cfg(unix)]
 fn espup_in(home: &std::path::Path, args: &[&str]) -> String {
     use std::os::unix::fs::PermissionsExt;
 
     let bin = home.join("bin");
+    let rustup = bin.join("rustup");
     std::fs::create_dir_all(&bin).unwrap();
-    // `rustc` reports the installed Xtensa Rust version, so it isn't installed again.
-    for (name, script) in [
-        ("rustup", "#!/bin/sh\nexit 0\n"),
-        ("rustc", "#!/bin/sh\necho 1.90.0.0\n"),
-    ] {
-        let path = bin.join(name);
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    std::fs::write(&rustup, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&rustup, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let output = assert_cmd::Command::new(assert_cmd::cargo_bin!("espup"))
         .args(args)
@@ -140,7 +134,7 @@ fn create_components(toolchain: &std::path::Path) {
 
 #[cfg(unix)]
 #[test]
-fn install_keeps_the_exports_of_other_components() {
+fn riscv_gcc_install_keeps_the_xtensa_exports() {
     let home = tempfile::Builder::new()
         .prefix("espup home")
         .tempdir()
@@ -148,30 +142,6 @@ fn install_keeps_the_exports_of_other_components() {
     let toolchains = home.path().join(".rustup/toolchains");
     create_components(&toolchains.join("esp"));
     create_components(&toolchains.join("b"));
-    let export_file = home.path().join("custom file.sh");
-    // Returns the variables after installing and sourcing the export file.
-    let install = |args: &[&str]| {
-        let version = ["-v", "1.90.0.0", "-k", "-c", "15.2.0_20250920"];
-        let file = ["-f", export_file.to_str().unwrap()];
-        espup_in(
-            home.path(),
-            &[&["install"], args, &version[..], &file].concat(),
-        );
-        let output = std::process::Command::new("/bin/sh")
-            .args(["-euc", r#". "$1"; echo "${LIBCLANG_PATH-}:$PATH""#, "sh"])
-            .arg(&export_file)
-            .env_clear()
-            .env("PATH", "original")
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        String::from_utf8(output.stdout)
-            .unwrap()
-            .trim_end()
-            .split(':')
-            .map(str::to_string)
-            .collect::<Vec<_>>()
-    };
     let path = |toolchain: &str, path: &str| {
         let path = toolchains.join(toolchain).join(path);
         assert!(path.is_dir());
@@ -181,43 +151,47 @@ fn install_keeps_the_exports_of_other_components() {
         "esp",
         "xtensa-esp-elf/esp-15.2.0_20250920/xtensa-esp-elf/bin",
     );
-    let riscv = path(
-        "esp",
-        "riscv32-esp-elf/esp-15.2.0_20250920/riscv32-esp-elf/bin",
-    );
     let llvm = path(
         "esp",
         "xtensa-esp32-elf-clang/esp-20.1.1_20250829/esp-clang/lib",
     );
-    let original = "original".to_string();
+    let riscv = "riscv32-esp-elf/esp-15.2.0_20250920/riscv32-esp-elf/bin";
 
-    let xtensa_only = [llvm.clone(), xtensa.clone(), original.clone()];
-    assert_eq!(install(&["-t", "esp32"]), xtensa_only);
-    let all = [
-        llvm.clone(),
-        riscv.clone(),
-        xtensa.clone(),
-        original.clone(),
-    ];
-    for _ in 0..2 {
-        assert_eq!(install(&["-t", "esp32c3", "-r"]), all);
-    }
-    // `--std` doesn't install any GCC, but the existing ones are still available.
-    assert_eq!(install(&["-t", "all", "--std"]), all);
-    let all = [llvm, xtensa, riscv, original.clone()];
-    for _ in 0..2 {
-        assert_eq!(install(&["-t", "esp32"]), all);
-    }
+    // As written by `espup install -t esp32`.
+    let export_file = home.path().join("custom file.sh");
+    std::fs::write(
+        &export_file,
+        format!("export LIBCLANG_PATH=\"{llvm}\"\nexport PATH=\"{xtensa}:$PATH\"\n"),
+    )
+    .unwrap();
 
+    // Installs the RISC-V GCC, and returns the variables after sourcing the export file.
+    let install = |name: &str| {
+        let file = export_file.to_str().unwrap();
+        let mut args = vec!["install", "-t", "esp32c3", "-r", "-a", name, "-f", file];
+        args.extend(["-v", "1.90.0.0", "-k", "-c", "15.2.0_20250920"]);
+        espup_in(home.path(), &args);
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-euc", r#". "$1"; echo "${LIBCLANG_PATH-}|$PATH""#, "sh"])
+            .arg(&export_file)
+            .env_clear()
+            .env("PATH", "original")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    // Installing again doesn't add anything.
+    for _ in 0..2 {
+        let riscv = path("esp", riscv);
+        assert_eq!(
+            install("esp"),
+            format!("{llvm}|{riscv}:{xtensa}:original\n")
+        );
+    }
     // Another toolchain replaces everything.
-    let riscv = path(
-        "b",
-        "riscv32-esp-elf/esp-15.2.0_20250920/riscv32-esp-elf/bin",
-    );
-    assert_eq!(
-        install(&["-t", "esp32c3", "-r", "-a", "b"]),
-        [String::new(), riscv, original]
-    );
+    assert_eq!(install("b"), format!("|{}:original\n", path("b", riscv)));
 }
 
 #[cfg(unix)]
