@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fix `install` emptying an existing export file, and asking to source it, when there is nothing to export, such as for RISC-V only targets (#622)
 - Fix `uninstall` removing `~/.espup/esp-clang` when it points to another toolchain (#622)
 - Fix `install` and `update` replacing a `~/.espup/esp-clang` link that works and points to another toolchain (#622)
+- Fix `install` and `update` removing the variables of the other components of the toolchain from the export file, such as the Xtensa ones when only installing the RISC-V GCC (#626)
+- Fix `install` and `update` overwriting `LIBCLANG_PATH` and `CLANG_PATH` with inherited values on Windows when LLVM isn't installed (#626)
+- Fix `uninstall` deleting `LIBCLANG_PATH` and `CLANG_PATH` on Windows when they point to another toolchain (#626)
+- Switch `~/.espup/esp-clang` to another toolchain with LLVM, if there is one, when uninstalling the toolchain that it points to (#626)
 
 ### Changed
 
