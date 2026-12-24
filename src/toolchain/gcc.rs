@@ -2,7 +2,7 @@
 
 #[cfg(windows)]
 use crate::{
-    env::{get_windows_path_var, set_env_variable},
+    env::{append_path_separator, get_windows_path_var, set_env_variable, strip_path_separator},
     toolchain::version_marker::VersionMarker,
 };
 use crate::{
@@ -241,7 +241,7 @@ pub async fn uninstall_gcc_toolchains(
         if gcc_path.exists() {
             #[cfg(windows)]
             if cfg!(windows) {
-                let mut updated_path = get_windows_path_var()?;
+                let mut updated_path = append_path_separator(&get_windows_path_var()?);
                 let gcc_version_path = format!(
                     "{}\\esp-{}\\{}\\bin",
                     gcc_path.display(),
@@ -252,7 +252,7 @@ pub async fn uninstall_gcc_toolchains(
                 let bin_path = format!("{}\\bin", gcc_path.display());
                 updated_path = updated_path.replace(&format!("{bin_path};"), "");
 
-                set_env_variable("PATH", &updated_path)?;
+                set_env_variable("PATH", strip_path_separator(&updated_path))?;
             }
             remove_dir_all(&gcc_path)
                 .await

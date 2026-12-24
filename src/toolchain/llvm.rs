@@ -2,7 +2,10 @@
 
 #[cfg(windows)]
 use crate::{
-    env::{delete_env_variable, get_windows_path_var, set_env_variable},
+    env::{
+        append_path_separator, delete_env_variable, get_windows_path_var, set_env_variable,
+        strip_path_separator,
+    },
     toolchain::version_marker::VersionMarker,
 };
 use crate::{
@@ -260,7 +263,7 @@ impl Llvm {
         if llvm_path.exists() {
             #[cfg(windows)]
             if cfg!(windows) {
-                let mut updated_path = get_windows_path_var()?.replace(
+                let mut updated_path = append_path_separator(&get_windows_path_var()?).replace(
                     &format!(
                         "{}\\{}\\esp-clang\\bin;",
                         llvm_path.display().to_string().replace('/', "\\"),
@@ -339,7 +342,7 @@ impl Llvm {
                     ),
                     "",
                 );
-                set_env_variable("PATH", &updated_path)?;
+                set_env_variable("PATH", strip_path_separator(&updated_path))?;
                 delete_env_variable("LIBCLANG_PATH")?;
                 delete_env_variable("CLANG_PATH")?;
             }

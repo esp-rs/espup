@@ -26,8 +26,11 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
-use tempfile::Builder;
-use tokio::fs::{remove_dir_all, remove_file};
+use tempfile::{Builder, TempDir};
+use tokio::{
+    fs::{remove_dir_all, remove_file},
+    task::block_in_place,
+};
 
 /// Xtensa Rust Toolchain repository
 const DEFAULT_XTENSA_RUST_REPOSITORY: &str =
@@ -261,35 +264,39 @@ impl XtensaRust {
 
             info!("Installing 'rust' component for Xtensa Rust toolchain");
 
-            if !Command::new("/usr/bin/env")
-                .arg("bash")
-                .arg(format!(
-                    "{}/rust-nightly-{}/install.sh",
-                    dist_dir_path, self.host_triple,
-                ))
-                .arg(format!("--destdir={}", staged.display()))
-                .arg("--prefix=''")
-                .arg("--without=rust-docs-json-preview,rust-docs")
-                .arg("--disable-ldconfig")
-                .stdout(Stdio::null())
-                .output()?
-                .status
-                .success()
+            if !block_in_place(|| {
+                Command::new("/usr/bin/env")
+                    .arg("bash")
+                    .arg(format!(
+                        "{}/rust-nightly-{}/install.sh",
+                        dist_dir_path, self.host_triple,
+                    ))
+                    .arg(format!("--destdir={}", staged.display()))
+                    .arg("--prefix=''")
+                    .arg("--without=rust-docs-json-preview,rust-docs")
+                    .arg("--disable-ldconfig")
+                    .stdout(Stdio::null())
+                    .output()
+            })?
+            .status
+            .success()
             {
                 return Err(Error::XtensaRust);
             }
 
             info!("Installing 'rust-src' component for Xtensa Rust toolchain");
-            if !Command::new("/usr/bin/env")
-                .arg("bash")
-                .arg(format!("{dist_dir_path}/rust-src-nightly/install.sh"))
-                .arg(format!("--destdir={}", staged.display()))
-                .arg("--prefix=''")
-                .arg("--disable-ldconfig")
-                .stdout(Stdio::null())
-                .output()?
-                .status
-                .success()
+            if !block_in_place(|| {
+                Command::new("/usr/bin/env")
+                    .arg("bash")
+                    .arg(format!("{dist_dir_path}/rust-src-nightly/install.sh"))
+                    .arg(format!("--destdir={}", staged.display()))
+                    .arg("--prefix=''")
+                    .arg("--disable-ldconfig")
+                    .stdout(Stdio::null())
+                    .output()
+            })?
+            .status
+            .success()
             {
                 return Err(Error::XtensaRustSrc);
             }
@@ -312,6 +319,41 @@ impl XtensaRust {
         // Never replace a working toolchain with an archive that has an unexpected layout.
         if !rustc_path(staged).is_file() {
             return Err(Error::XtensaRust);
+        }
+        Ok(())
+    }
+
+    /// Replaces the installed toolchain with the one in `staged`, and deletes `work_dir`.
+    ///
+    /// Must not be `async`: if another component fails, this task is cancelled at the next
+    /// `await`, which would leave the toolchain half replaced.
+    fn replace_toolchain(&self, work_dir: TempDir, staged: &Path) -> Result<(), Error> {
+        let toolchain = &self.toolchain_destination;
+        match swap_toolchain(toolchain, work_dir.path(), staged, &self.marker_content()) {
+            Ok(()) => {}
+            Err(SwapError::Restored(error)) => {
+                return Err(Error::ReplaceToolchain {
+                    toolchain: toolchain.display().to_string(),
+                    error,
+                });
+            }
+            Err(SwapError::NotRestored {
+                error,
+                restore_error,
+                backup,
+            }) => {
+                // The working directory has the only copy of the previous files.
+                let _ = work_dir.keep();
+                return Err(Error::RestoreToolchain {
+                    toolchain: toolchain.display().to_string(),
+                    error,
+                    restore_error,
+                    backup: backup.display().to_string(),
+                });
+            }
+        }
+        if let Err(err) = work_dir.close() {
+            warn!("Failed to remove the files of the previous toolchain: {err}");
         }
         Ok(())
     }
@@ -389,34 +431,7 @@ impl Installable for XtensaRust {
         let staged = work_dir.path().join("new");
         self.stage(work_dir.path(), &staged).await?;
 
-        // There must not be any `await` from here on: if another component fails, this task is
-        // cancelled at the next one, which would leave the toolchain half replaced.
-        match swap_toolchain(toolchain, work_dir.path(), &staged, &self.marker_content()) {
-            Ok(()) => {}
-            Err(SwapError::Restored(error)) => {
-                return Err(Error::ReplaceToolchain {
-                    toolchain: toolchain.display().to_string(),
-                    error,
-                });
-            }
-            Err(SwapError::NotRestored {
-                error,
-                restore_error,
-                backup,
-            }) => {
-                // The working directory has the only copy of the previous files.
-                let _ = work_dir.keep();
-                return Err(Error::RestoreToolchain {
-                    toolchain: toolchain.display().to_string(),
-                    error,
-                    restore_error,
-                    backup: backup.display().to_string(),
-                });
-            }
-        }
-        if let Err(err) = work_dir.close() {
-            warn!("Failed to remove the files of the previous toolchain: {err}");
-        }
+        block_in_place(|| self.replace_toolchain(work_dir, &staged))?;
 
         Ok(vec![]) // No exports
     }
@@ -472,26 +487,28 @@ impl Installable for RiscVTarget {
             self.stable_version
         );
 
-        if !Command::new("rustup")
-            .args([
-                "toolchain",
-                "install",
-                &self.stable_version,
-                "--profile",
-                "minimal",
-                "--component",
-                "rust-src",
-                "--target",
-                "riscv32imc-unknown-none-elf",
-                "--target",
-                "riscv32imac-unknown-none-elf",
-                "--target",
-                "riscv32imafc-unknown-none-elf",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?
-            .success()
+        if !block_in_place(|| {
+            Command::new("rustup")
+                .args([
+                    "toolchain",
+                    "install",
+                    &self.stable_version,
+                    "--profile",
+                    "minimal",
+                    "--component",
+                    "rust-src",
+                    "--target",
+                    "riscv32imc-unknown-none-elf",
+                    "--target",
+                    "riscv32imac-unknown-none-elf",
+                    "--target",
+                    "riscv32imafc-unknown-none-elf",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+        })?
+        .success()
         {
             return Err(Error::InstallRiscvTarget(self.stable_version.clone()));
         }
@@ -721,7 +738,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn failed_update_keeps_the_previous_toolchain() {
         let dir = TempDir::new().unwrap();
         let toolchain = dir.path().join("esp");
@@ -743,7 +760,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn only_complete_installations_are_reused() {
         let dir = TempDir::new().unwrap();
         let toolchain = dir.path().join("esp");

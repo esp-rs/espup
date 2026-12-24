@@ -40,6 +40,10 @@ pub enum Error {
     #[error("Invalid download file name: '{0}'")]
     InvalidDownloadName(String),
 
+    #[diagnostic(code(espup::toolchain::invalid_proxy))]
+    #[error("Invalid proxy URL in environment variable '{0}'")]
+    InvalidProxy(&'static str),
+
     #[diagnostic(code(espup::toolchain::rust::invalid_version))]
     #[error(
         "Invalid toolchain version '{0}'. Verify that the format is correct: '<major>.<minor>.<patch>.<subpatch>' or '<major>.<minor>.<patch>', and that the release exists in https://github.com/esp-rs/rust-build/releases"
@@ -142,6 +146,10 @@ pub enum Error {
     #[diagnostic(code(espup::targets::unsupported_target))]
     #[error("Target '{0}' is not supported")]
     UnsupportedTarget(String),
+
+    #[diagnostic(code(espup::env::unsupported_windows_path))]
+    #[error("Not modifying the user `Path` in the registry (HKEY_CURRENT_USER\\Environment): {0}")]
+    UnsupportedWindowsPath(String),
 
     #[diagnostic(code(espup::toolchain::rust::rust))]
     #[error("Failed to install 'rust' component of Xtensa Rust")]
