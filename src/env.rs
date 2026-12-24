@@ -11,8 +11,9 @@ use std::{
 };
 #[cfg(windows)]
 use winreg::{
-    RegKey,
-    enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE},
+    RegKey, RegValue,
+    enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_EXPAND_SZ, REG_SZ},
+    types::{FromRegValue, ToRegValue},
 };
 
 #[cfg(windows)]
@@ -20,8 +21,73 @@ const DEFAULT_EXPORT_FILE: &str = "export-esp.ps1";
 #[cfg(not(windows))]
 const DEFAULT_EXPORT_FILE: &str = "export-esp.sh";
 
+/// Registry types that Windows supports for the user `Path`.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PathType {
+    /// `REG_SZ`: `%VARIABLE%` references are not expanded.
+    Plain,
+    /// `REG_EXPAND_SZ`: `%VARIABLE%` references are expanded.
+    Expandable,
+}
+
+/// Returns the type to write the user `Path` with, or `None` if it already holds `new`.
+#[cfg(any(windows, test))]
+fn path_type_to_write(current: Option<&(String, PathType)>, new: &str) -> Option<PathType> {
+    let (path, path_type) = match current {
+        Some((path, path_type)) => (path.as_str(), *path_type),
+        None => ("", PathType::Expandable),
+    };
+    (path != new).then_some(path_type)
+}
+
+/// Reads `Path` and its type from `environment`, or `None` if the value doesn't exist.
+#[cfg(windows)]
+fn read_windows_path(environment: &RegKey) -> Result<Option<(String, PathType)>, Error> {
+    let value = match environment.get_raw_value("Path") {
+        Ok(value) => value,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    let path_type = match value.vtype {
+        REG_SZ => PathType::Plain,
+        REG_EXPAND_SZ => PathType::Expandable,
+        other => {
+            return Err(Error::UnsupportedWindowsPath(format!(
+                "expected type REG_SZ or REG_EXPAND_SZ, found {other:?}"
+            )));
+        }
+    };
+    // Reading a `String` would replace invalid characters, and writing it back would corrupt `Path`
+    let path = std::ffi::OsString::from_reg_value(&value)?
+        .into_string()
+        .map_err(|_| Error::UnsupportedWindowsPath("it is not valid Unicode".to_string()))?;
+    Ok(Some((path, path_type)))
+}
+
+/// Writes `Path` to `environment` keeping its type. Returns whether anything was written.
+#[cfg(windows)]
+fn write_windows_path(environment: &RegKey, path: &str) -> Result<bool, Error> {
+    let current = read_windows_path(environment)?;
+    let Some(path_type) = path_type_to_write(current.as_ref(), path) else {
+        return Ok(false);
+    };
+    let value = RegValue {
+        vtype: match path_type {
+            PathType::Plain => REG_SZ,
+            PathType::Expandable => REG_EXPAND_SZ,
+        },
+        ..path.to_reg_value()
+    };
+    environment.set_raw_value("Path", &value)?;
+    Ok(true)
+}
+
 #[cfg(windows)]
 /// Sets an environment variable for the current user.
+///
+/// `Path` keeps its registry type, and is created as `REG_EXPAND_SZ` if it doesn't exist. Any
+/// other variable is stored as `REG_SZ`.
 pub fn set_env_variable(key: &str, value: &str) -> Result<(), Error> {
     use std::ptr;
     use winapi::shared::minwindef::*;
@@ -30,8 +96,14 @@ pub fn set_env_variable(key: &str, value: &str) -> Result<(), Error> {
     };
 
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let environment_key = hkcu.open_subkey_with_flags("Environment", KEY_WRITE)?;
-    environment_key.set_value(key, &value)?;
+    let environment_key = hkcu.open_subkey_with_flags("Environment", KEY_READ | KEY_WRITE)?;
+    if key.eq_ignore_ascii_case("Path") {
+        if !write_windows_path(&environment_key, value)? {
+            return Ok(());
+        }
+    } else {
+        environment_key.set_value(key, &value)?;
+    }
 
     // Tell other processes to update their environment
     #[allow(clippy::unnecessary_cast)]
@@ -105,12 +177,37 @@ pub fn create_export_file(export_file: &PathBuf, exports: &[String]) -> Result<(
 }
 
 #[cfg(windows)]
-// Get the windows PATH variable out of the registry as a String.
+/// Gets the unexpanded user `Path` out of the registry, which is empty if it doesn't exist.
 pub fn get_windows_path_var() -> Result<String, Error> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let env = hkcu.open_subkey("Environment")?;
-    let path: String = env.get_value("Path")?;
-    Ok(path)
+    Ok(read_windows_path(&env)?
+        .map(|(path, _)| path)
+        .unwrap_or_default())
+}
+
+/// Adds `entry` to the front of `path`.
+#[cfg(any(windows, test))]
+fn prepend_path_entry(entry: &str, path: &str) -> String {
+    if path.is_empty() {
+        entry.to_string()
+    } else {
+        format!("{entry};{path}")
+    }
+}
+
+/// Appends a separator to `path`, so that removing `entry;` also matches the last entry.
+///
+/// Undo it with [`strip_path_separator`] after removing the entries.
+#[cfg(any(windows, test))]
+pub(crate) fn append_path_separator(path: &str) -> String {
+    format!("{path};")
+}
+
+/// Removes the separator added by [`append_path_separator`].
+#[cfg(any(windows, test))]
+pub(crate) fn strip_path_separator(path: &str) -> &str {
+    path.strip_suffix(';').unwrap_or(path)
 }
 
 #[cfg(windows)]
@@ -126,21 +223,23 @@ pub fn set_env() -> Result<(), Error> {
 // Keep registry writes injectable so persistence can be tested without changing the host.
 #[cfg(any(windows, test))]
 fn persist_windows_env(
-    mut path: String,
+    original_path: String,
     get_variable: impl Fn(&str) -> Option<String>,
     mut set_variable: impl FnMut(&str, &str) -> Result<(), Error>,
 ) -> Result<(), Error> {
+    let mut path = original_path.clone();
+
     if let Some(xtensa_gcc) = get_variable("XTENSA_GCC") {
         let xtensa_gcc: &str = &xtensa_gcc;
         if !path.contains(xtensa_gcc) {
-            path = format!("{xtensa_gcc};{path}");
+            path = prepend_path_entry(xtensa_gcc, &path);
         }
     }
 
     if let Some(riscv_gcc) = get_variable("RISCV_GCC") {
         let riscv_gcc: &str = &riscv_gcc;
         if !path.contains(riscv_gcc) {
-            path = format!("{riscv_gcc};{path}");
+            path = prepend_path_entry(riscv_gcc, &path);
         }
     }
 
@@ -151,7 +250,7 @@ fn persist_windows_env(
     if let Some(libclang_bin_path) = get_variable("LIBCLANG_BIN_PATH") {
         let libclang_bin_path: &str = &libclang_bin_path;
         if !path.contains(libclang_bin_path) {
-            path = format!("{libclang_bin_path};{path}");
+            path = prepend_path_entry(libclang_bin_path, &path);
         }
     }
 
@@ -159,7 +258,9 @@ fn persist_windows_env(
         set_variable("CLANG_PATH", &clang_path)?;
     }
 
-    set_variable("PATH", &path)?;
+    if path != original_path {
+        set_variable("PATH", &path)?;
+    }
     Ok(())
 }
 
@@ -195,7 +296,10 @@ pub fn print_post_install_msg(export_file: &Path) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use crate::{
-        env::{DEFAULT_EXPORT_FILE, create_export_file, get_export_file, persist_windows_env},
+        env::{
+            DEFAULT_EXPORT_FILE, PathType, append_path_separator, create_export_file,
+            get_export_file, path_type_to_write, persist_windows_env, strip_path_separator,
+        },
         error::Error,
     };
     use directories::BaseDirs;
@@ -231,18 +335,70 @@ mod tests {
     }
 
     #[test]
-    fn missing_windows_variables_leave_path_unchanged() {
-        let mut written = Vec::new();
-        persist_windows_env(
-            "existing".into(),
-            |_| None,
-            |key, value| {
-                written.push((key.to_string(), value.to_string()));
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert_eq!(written, [("PATH".into(), "existing".into())]);
+    fn unchanged_windows_path_is_not_written() {
+        for xtensa_gcc in [None, Some(r"C:\gcc\bin".to_string())] {
+            persist_windows_env(
+                r"%USERPROFILE%\bin;C:\gcc\bin;".into(),
+                |key| xtensa_gcc.clone().filter(|_| key == "XTENSA_GCC"),
+                |key, _| panic!("{key} should not be written"),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn windows_path_is_extended_without_expanding_or_adding_empty_entries() {
+        for (path, expected) in [
+            ("", r"C:\riscv\bin;C:\xtensa\bin"),
+            (
+                r"%USERPROFILE%\bin;",
+                r"C:\riscv\bin;C:\xtensa\bin;%USERPROFILE%\bin;",
+            ),
+        ] {
+            let mut written = Vec::new();
+            persist_windows_env(
+                path.into(),
+                |key| match key {
+                    "XTENSA_GCC" => Some(r"C:\xtensa\bin".into()),
+                    "RISCV_GCC" => Some(r"C:\riscv\bin".into()),
+                    _ => None,
+                },
+                |key, value| {
+                    written.push((key.to_string(), value.to_string()));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(written, [("PATH".to_string(), expected.to_string())]);
+        }
+    }
+
+    #[test]
+    fn windows_path_entries_are_removed_from_any_position() {
+        for (path, expected) in [
+            ("", ""),
+            (r"C:\gcc\bin", ""),
+            (r"C:\gcc\bin;", ""),
+            (r"C:\gcc\bin;%USERPROFILE%\bin", r"%USERPROFILE%\bin"),
+            (r"%USERPROFILE%\bin;C:\gcc\bin", r"%USERPROFILE%\bin"),
+            (r"%USERPROFILE%\bin;C:\gcc\bin;", r"%USERPROFILE%\bin;"),
+            (r"%USERPROFILE%\bin", r"%USERPROFILE%\bin"),
+            (r"%USERPROFILE%\bin;", r"%USERPROFILE%\bin;"),
+        ] {
+            let updated = append_path_separator(path).replace(r"C:\gcc\bin;", "");
+            assert_eq!(strip_path_separator(&updated), expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn windows_path_type_is_preserved_and_defaults_to_expandable() {
+        for path_type in [PathType::Plain, PathType::Expandable] {
+            let current = ("existing".to_string(), path_type);
+            assert_eq!(path_type_to_write(Some(&current), "new"), Some(path_type));
+            assert_eq!(path_type_to_write(Some(&current), "existing"), None);
+        }
+        assert_eq!(path_type_to_write(None, "new"), Some(PathType::Expandable));
+        assert_eq!(path_type_to_write(None, ""), None);
     }
 
     #[test]
@@ -320,5 +476,110 @@ mod tests {
             "export VAR2=value2".to_string(),
         ];
         assert!(create_export_file(&export_file, &exports).is_err());
+    }
+}
+
+// These tests must never touch `HKCU\Environment`, so they only use their own temporary keys.
+#[cfg(all(test, windows))]
+mod registry_tests {
+    use super::*;
+    use winreg::enums::{REG_BINARY, REG_MULTI_SZ, RegType};
+
+    struct TempKey {
+        key: RegKey,
+        path: String,
+    }
+
+    impl TempKey {
+        fn new(test: &str) -> Self {
+            let path = format!(r"Software\espup-test-{}-{test}", std::process::id());
+            let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
+                .create_subkey(&path)
+                .unwrap();
+            Self { key, path }
+        }
+
+        fn set(&self, vtype: RegType, path: &str) {
+            let value = RegValue {
+                vtype,
+                ..path.to_reg_value()
+            };
+            self.key.set_raw_value("Path", &value).unwrap();
+        }
+
+        fn get(&self) -> (RegType, String) {
+            let value = self.key.get_raw_value("Path").unwrap();
+            let path = String::from_reg_value(&value).unwrap();
+            (value.vtype, path)
+        }
+    }
+
+    impl Drop for TempKey {
+        fn drop(&mut self) {
+            let _ = RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn path_type_and_unexpanded_text_are_preserved() {
+        for (test, vtype) in [("expand-sz", REG_EXPAND_SZ), ("sz", REG_SZ)] {
+            let temp = TempKey::new(test);
+            let original = r"%USERPROFILE%\AppData\Local\Microsoft\WindowsApps;C:\tools";
+            temp.set(vtype.clone(), original);
+
+            // Install
+            let (path, _) = read_windows_path(&temp.key).unwrap().unwrap();
+            assert_eq!(path, original);
+            let installed = prepend_path_entry(r"C:\gcc\bin", &path);
+            assert!(write_windows_path(&temp.key, &installed).unwrap());
+            assert_eq!(
+                temp.get(),
+                (vtype.clone(), format!(r"C:\gcc\bin;{original}"))
+            );
+            assert!(!write_windows_path(&temp.key, &installed).unwrap());
+
+            // Uninstall
+            assert!(write_windows_path(&temp.key, original).unwrap());
+            assert_eq!(temp.get(), (vtype, original.to_string()));
+        }
+    }
+
+    #[test]
+    fn missing_path_is_created_as_expandable() {
+        let temp = TempKey::new("missing");
+        assert_eq!(read_windows_path(&temp.key).unwrap(), None);
+        assert!(!write_windows_path(&temp.key, "").unwrap());
+        assert_eq!(read_windows_path(&temp.key).unwrap(), None);
+
+        assert!(write_windows_path(&temp.key, r"C:\gcc\bin").unwrap());
+        assert_eq!(temp.get(), (REG_EXPAND_SZ, r"C:\gcc\bin".to_string()));
+    }
+
+    #[test]
+    fn unsupported_path_is_rejected_and_left_untouched() {
+        let temp = TempKey::new("unsupported");
+        // An unpaired surrogate is valid in the registry, but not in a `String`
+        let invalid_unicode = vec![0x00, 0xD8, 0x00, 0x00];
+        for (vtype, bytes) in [
+            (REG_BINARY, vec![0x12, 0x34]),
+            (REG_MULTI_SZ, vec![0x41, 0x00, 0x00, 0x00, 0x00, 0x00]),
+            (REG_EXPAND_SZ, invalid_unicode),
+        ] {
+            let value = RegValue {
+                vtype,
+                bytes: bytes.into(),
+            };
+            temp.key.set_raw_value("Path", &value).unwrap();
+
+            assert!(matches!(
+                read_windows_path(&temp.key),
+                Err(Error::UnsupportedWindowsPath(_))
+            ));
+            assert!(matches!(
+                write_windows_path(&temp.key, "new"),
+                Err(Error::UnsupportedWindowsPath(_))
+            ));
+            assert!(temp.key.get_raw_value("Path").unwrap() == value);
+        }
     }
 }

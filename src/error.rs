@@ -40,6 +40,10 @@ pub enum Error {
     #[error("Invalid download file name: '{0}'")]
     InvalidDownloadName(String),
 
+    #[diagnostic(code(espup::toolchain::invalid_proxy))]
+    #[error("Invalid proxy URL in environment variable '{0}'")]
+    InvalidProxy(&'static str),
+
     #[diagnostic(code(espup::toolchain::rust::invalid_version))]
     #[error(
         "Invalid toolchain version '{0}'. Verify that the format is correct: '<major>.<minor>.<patch>.<subpatch>' or '<major>.<minor>.<patch>', and that the release exists in https://github.com/esp-rs/rust-build/releases"
@@ -79,6 +83,26 @@ pub enum Error {
     #[error("Failed to remove '{0}'")]
     RemoveDirectory(String),
 
+    #[diagnostic(code(espup::toolchain::rust::replace_toolchain))]
+    #[error(
+        "Failed to replace the Xtensa Rust toolchain in '{toolchain}', the previous files were restored: {error}"
+    )]
+    ReplaceToolchain {
+        toolchain: String,
+        error: std::io::Error,
+    },
+
+    #[diagnostic(code(espup::toolchain::rust::restore_toolchain))]
+    #[error(
+        "Failed to replace the Xtensa Rust toolchain in '{toolchain}' ({error}) and to restore the previous files ({restore_error}). They were kept in '{backup}', which the next successful installation or uninstallation deletes. Copy them elsewhere to keep them"
+    )]
+    RestoreToolchain {
+        toolchain: String,
+        error: std::io::Error,
+        restore_error: std::io::Error,
+        backup: String,
+    },
+
     #[error(transparent)]
     ZipError(#[from] zip::result::ZipError),
 
@@ -109,9 +133,23 @@ pub enum Error {
     #[error("Host triple '{0}' is not supported")]
     UnsupportedHostTriple(String),
 
+    #[diagnostic(code(espup::toolchain::rust::unsupported_host_version))]
+    #[error(
+        "Xtensa Rust {version} is not available for host '{host}': {last_version} was the last version released for it. Use '-v {last_version}' to install that version"
+    )]
+    UnsupportedHostVersion {
+        host: String,
+        version: String,
+        last_version: String,
+    },
+
     #[diagnostic(code(espup::targets::unsupported_target))]
     #[error("Target '{0}' is not supported")]
     UnsupportedTarget(String),
+
+    #[diagnostic(code(espup::env::unsupported_windows_path))]
+    #[error("Not modifying the user `Path` in the registry (HKEY_CURRENT_USER\\Environment): {0}")]
+    UnsupportedWindowsPath(String),
 
     #[diagnostic(code(espup::toolchain::rust::rust))]
     #[error("Failed to install 'rust' component of Xtensa Rust")]

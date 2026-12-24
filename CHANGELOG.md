@@ -15,6 +15,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fix RUSTSEC-2026-0594 by updating `cookie` to 0.18.4 (#616)
 - Fix RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659 by updating `serde_json` to 1.0.157 (#616)
 - Fix `install` and `update` failing when the GitHub API rate limit is exhausted by resolving the latest Xtensa Rust version without the GitHub API (#617)
+- Fix stalled downloads hanging forever by adding connect and inactivity timeouts, which `--disable-timeouts` turns off (#619)
+- Wait between download retries, retry transient HTTP errors and don't retry permanent ones such as 404 (#619)
+- Fix panic when the proxy environment variables are empty or malformed, and honour `NO_PROXY` (#619)
+- Fix entries such as `%USERPROFILE%` in the user `Path` no longer being expanded after installing or uninstalling on Windows (#618)
+- Fix `install` failing on Windows when the user has no `Path` variable (#618)
+- Keep the previous Xtensa Rust toolchain when an installation or update fails (#620)
+- Fail before changing anything when the requested Xtensa Rust version was never released for the host (`x86_64-apple-darwin` after 1.90.0.0 and `x86_64-pc-windows-gnu` after 1.87.0.0) (#620)
+- Don't reuse incomplete Xtensa Rust installations. Toolchains installed by older `espup` versions are reinstalled once (#620)
+- Reuse complete Xtensa Rust installations whose `rustc` can't be executed (#620)
+- Fix `uninstall` keeping the Xtensa Rust files of toolchains whose name contains a component name, such as `my-xtensa-esp-elf` (#620)
 - Check that the directory of `--export-file` exists before the installation, instead of failing after everything is installed (#621)
 
 ### Changed
