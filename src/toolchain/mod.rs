@@ -116,10 +116,17 @@ fn build_proxy_blocking_client() -> Result<Client, Error> {
 }
 
 /// Build a reqwest client with proxy if env var is set
-///
-/// Only connecting has a timeout. Callers have to limit the rest of the request.
 fn build_proxy_async_client(redirect: Policy) -> Result<reqwest::Client, Error> {
-    let mut builder = reqwest::Client::builder().redirect(redirect);
+    Ok(proxy_async_client_builder(redirect)?.build()?)
+}
+
+/// Only connecting has a timeout. Callers have to limit the rest of the request.
+fn proxy_async_client_builder(redirect: Policy) -> Result<reqwest::ClientBuilder, Error> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(redirect)
+        // Without this, retries reuse the HTTP/2 connection of the failed request, which never
+        // recovers if the connection itself is dead.
+        .pool_max_idle_per_host(0);
     if disable_http_timeouts() {
         debug!("HTTP timeouts disabled for async client");
     } else {
@@ -128,8 +135,7 @@ fn build_proxy_async_client(redirect: Policy) -> Result<reqwest::Client, Error> 
     if let Some(proxy) = https_proxy()? {
         builder = builder.proxy(proxy);
     }
-    let client = builder.build()?;
-    Ok(client)
+    Ok(builder)
 }
 
 fn create_download_progress_bar(file_name: &str, total_len: Option<u64>) -> indicatif::ProgressBar {
@@ -1038,6 +1044,62 @@ mod tests {
             assert!(!requests[0].contains("range:"), "{requests:?}");
             assert!(requests[1].contains("range: bytes=5-\r\n"), "{requests:?}");
         }
+    }
+
+    /// Accepts an HTTP/2 connection and returns it after receiving a request on stream 1.
+    async fn accept_http2_request(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const PREFACE_LEN: usize = 24;
+        const HEADERS: u8 = 1;
+        const EMPTY_SETTINGS: [u8; 9] = [0, 0, 0, 4, 0, 0, 0, 0, 0];
+
+        let (mut stream, _) = listener.accept().await.unwrap();
+        stream.read_exact(&mut [0; PREFACE_LEN]).await.unwrap();
+        stream.write_all(&EMPTY_SETTINGS).await.unwrap();
+        loop {
+            let mut header = [0; 9];
+            stream.read_exact(&mut header).await.unwrap();
+            let len = u32::from_be_bytes([0, header[0], header[1], header[2]]);
+            let mut payload = vec![0; len as usize];
+            stream.read_exact(&mut payload).await.unwrap();
+            if header[3] == HEADERS {
+                return stream;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_do_not_reuse_a_dead_http2_connection() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            // The first connection stays open, but never answers.
+            let _dead = accept_http2_request(&listener).await;
+            let mut stream = accept_http2_request(&listener).await;
+            // HEADERS with `:status: 200`, then DATA with the end of the stream.
+            let mut reply = vec![0, 0, 1, 1, 4, 0, 0, 0, 1, 0x88];
+            reply.extend([0, 0, 11, 0, 1, 0, 0, 0, 1]);
+            reply.extend(b"hello world");
+            stream.write_all(&reply).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        let client = proxy_async_client_builder(Policy::default())
+            .unwrap()
+            .http2_prior_knowledge()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.part");
+        let bar = indicatif::ProgressBar::hidden();
+        let attempt = || download_attempt(&client, &url, "file", &path, Some(STALL_TIMEOUT), &bar);
+
+        assert!(matches!(attempt().await, Err(RetryError::Transient { .. })));
+        attempt().await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"hello world");
     }
 
     #[tokio::test]
