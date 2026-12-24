@@ -25,6 +25,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Don't reuse incomplete Xtensa Rust installations. Toolchains installed by older `espup` versions are reinstalled once (#620)
 - Reuse complete Xtensa Rust installations whose `rustc` can't be executed (#620)
 - Fix `uninstall` keeping the Xtensa Rust files of toolchains whose name contains a component name, such as `my-xtensa-esp-elf` (#620)
+- Fix `install` emptying an existing export file, and asking to source it, when there is nothing to export, such as for RISC-V only targets (#622)
+- Fix `uninstall` removing `~/.espup/esp-clang` when it points to another toolchain (#622)
+- Fix `install` and `update` replacing a `~/.espup/esp-clang` link that works and points to another toolchain (#622)
+- Fix `install` and `update` removing the variables of the other components of the toolchain from the export file, such as the Xtensa ones when only installing the RISC-V GCC (#622)
+- Fix `install` and `update` overwriting `LIBCLANG_PATH` and `CLANG_PATH` with inherited values on Windows when LLVM isn't installed (#622)
+- Fix `uninstall` deleting `LIBCLANG_PATH` and `CLANG_PATH` on Windows when they point to another toolchain (#622)
+- Switch `~/.espup/esp-clang` to another toolchain with LLVM, if there is one, when uninstalling the toolchain that it points to (#622)
 
 ### Changed
 
