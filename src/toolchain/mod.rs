@@ -512,8 +512,14 @@ async fn install_all(
             let retry_strategy = FixedInterval::from_millis(50).take(3);
             Retry::spawn(retry_strategy, || async {
                 app.install().await.map_err(|err| match err {
-                    // Downloads have already retried these errors if it made sense.
-                    Error::HttpError(_) | Error::RewquestError(_) | Error::InvalidProxy(_) => {
+                    // Downloads have already retried the network errors if it made sense. Retrying
+                    // a failed replacement would download the toolchain again, and take a half
+                    // replaced toolchain for the previous one.
+                    Error::HttpError(_)
+                    | Error::RewquestError(_)
+                    | Error::InvalidProxy(_)
+                    | Error::ReplaceToolchain { .. }
+                    | Error::RestoreToolchain { .. } => {
                         warn!("Installation for '{}' failed. Error: {err}", app.name());
                         RetryError::permanent(err)
                     }
@@ -822,6 +828,7 @@ mod tests {
     struct TestInstaller {
         attempts: std::sync::Arc<AtomicUsize>,
         failures: usize,
+        error: fn() -> Error,
         panic: bool,
     }
 
@@ -830,7 +837,7 @@ mod tests {
         async fn install(&self) -> Result<Vec<String>, Error> {
             assert!(!self.panic, "simulated installer panic");
             if self.attempts.fetch_add(1, atomic::Ordering::SeqCst) < self.failures {
-                return Err(Error::XtensaRust);
+                return Err((self.error)());
             }
             Ok(vec!["export TEST=1".into()])
         }
@@ -900,6 +907,7 @@ mod tests {
         let installer = TestInstaller {
             attempts: Default::default(),
             failures: 0,
+            error: || Error::XtensaRust,
             panic: true,
         };
         let result = tokio::time::timeout(
@@ -917,6 +925,7 @@ mod tests {
         let installer = TestInstaller {
             attempts: attempts.clone(),
             failures: 2,
+            error: || Error::XtensaRust,
             panic: false,
         };
         assert_eq!(
@@ -932,12 +941,41 @@ mod tests {
         let installer = TestInstaller {
             attempts: Default::default(),
             failures: usize::MAX,
+            error: || Error::XtensaRust,
             panic: false,
         };
         assert!(matches!(
             install_all(vec![Box::new(installer)]).await,
             Err(Error::XtensaRust)
         ));
+    }
+
+    #[tokio::test]
+    async fn failed_toolchain_replacements_are_not_retried() {
+        let errors: [fn() -> Error; 2] = [
+            || Error::ReplaceToolchain {
+                toolchain: "esp".into(),
+                error: std::io::ErrorKind::PermissionDenied.into(),
+            },
+            || Error::RestoreToolchain {
+                toolchain: "esp".into(),
+                error: std::io::ErrorKind::PermissionDenied.into(),
+                restore_error: std::io::ErrorKind::PermissionDenied.into(),
+                backup: "esp/old".into(),
+            },
+        ];
+        for error in errors {
+            let attempts = std::sync::Arc::new(AtomicUsize::new(0));
+            let installer = TestInstaller {
+                attempts: attempts.clone(),
+                failures: usize::MAX,
+                error,
+                panic: false,
+            };
+            let result = install_all(vec![Box::new(installer)]).await;
+            assert_eq!(result.unwrap_err().to_string(), error().to_string());
+            assert_eq!(attempts.load(atomic::Ordering::SeqCst), 1);
+        }
     }
 
     const STALL_TIMEOUT: Duration = Duration::from_millis(500);

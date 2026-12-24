@@ -94,7 +94,7 @@ pub enum Error {
 
     #[diagnostic(code(espup::toolchain::rust::restore_toolchain))]
     #[error(
-        "Failed to replace the Xtensa Rust toolchain in '{toolchain}' ({error}) and to restore the previous files ({restore_error}). They were kept in '{backup}'"
+        "Failed to replace the Xtensa Rust toolchain in '{toolchain}' ({error}) and to restore the previous files ({restore_error}). They were kept in '{backup}', which the next successful installation or uninstallation deletes. Copy them elsewhere to keep them"
     )]
     RestoreToolchain {
         toolchain: String,
