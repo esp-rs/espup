@@ -146,3 +146,44 @@ fn uninstall_keeps_the_clang_link_of_another_toolchain() {
     assert!(!toolchains.join("esp").exists());
     assert!(!espup_dir.exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn install_only_replaces_the_clang_link_of_its_own_toolchain() {
+    let home = tempfile::tempdir().unwrap();
+    let toolchains = home.path().join(".rustup/toolchains");
+    // Complete installations are reused, so nothing is downloaded.
+    let create_llvm = |name: &str, version: &str| {
+        let path = toolchains
+            .join(name)
+            .join("xtensa-esp32-elf-clang")
+            .join(version);
+        let lib = path.join("esp-clang/lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(path.join(".espup-installed"), "").unwrap();
+        lib
+    };
+    let install = |name: &str, rust_version: &str| {
+        let host = "x86_64-unknown-linux-gnu";
+        let toolchain = toolchains.join(name);
+        std::fs::create_dir_all(toolchain.join("bin")).unwrap();
+        std::fs::write(toolchain.join("bin/rustc"), "").unwrap();
+        let marker = format!("{rust_version}-{host}");
+        std::fs::write(toolchain.join(".espup-installed"), marker).unwrap();
+
+        let mut args = vec!["install", "-a", name, "-t", "esp32", "--std", "-d", host];
+        args.extend(["-v", rust_version, "--skip-version-parse"]);
+        espup_in(home.path(), &args);
+        std::fs::read_link(home.path().join(".espup/esp-clang")).unwrap()
+    };
+    let old = create_llvm("esp", "esp-19.1.2_20250225");
+    let new = create_llvm("esp", "esp-20.1.1_20250829");
+    let other = create_llvm("b", "esp-20.1.1_20250829");
+
+    assert_eq!(install("esp", "1.88.0.0"), old);
+    assert_eq!(install("b", "1.90.0.0"), old);
+    assert_eq!(install("esp", "1.90.0.0"), new);
+
+    std::fs::remove_dir_all(toolchains.join("esp")).unwrap();
+    assert_eq!(install("b", "1.90.0.0"), other);
+}
