@@ -40,6 +40,10 @@ pub enum Error {
     #[error("Invalid download file name: '{0}'")]
     InvalidDownloadName(String),
 
+    #[diagnostic(code(espup::toolchain::invalid_proxy))]
+    #[error("Invalid proxy URL in environment variable '{0}'")]
+    InvalidProxy(&'static str),
+
     #[diagnostic(code(espup::toolchain::rust::invalid_version))]
     #[error(
         "Invalid toolchain version '{0}'. Verify that the format is correct: '<major>.<minor>.<patch>.<subpatch>' or '<major>.<minor>.<patch>', and that the release exists in https://github.com/esp-rs/rust-build/releases"
