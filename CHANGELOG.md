@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fix RUSTSEC-2026-0594 by updating `cookie` to 0.18.4 (#616)
 - Fix RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659 by updating `serde_json` to 1.0.157 (#616)
 - Fix `install` and `update` failing when the GitHub API rate limit is exhausted by resolving the latest Xtensa Rust version without the GitHub API (#617)
+- Fix entries such as `%USERPROFILE%` in the user `Path` no longer being expanded after installing or uninstalling on Windows (#618)
+- Fix `install` failing on Windows when the user has no `Path` variable (#618)
 
 ### Changed
 
