@@ -35,6 +35,7 @@ use tokio_stream::StreamExt;
 use xz2::read::XzDecoder;
 use zip::ZipArchive;
 
+mod checksum;
 pub mod gcc;
 pub mod llvm;
 pub mod rust;
@@ -369,12 +370,55 @@ fn validate_download_file_name(file_name: &str) -> Result<(), Error> {
 }
 
 /// Downloads a file from a URL and uncompresses it, if necesary, to the output directory.
+///
+/// The content of the file is not verified.
 pub async fn download_file(
     url: String,
     file_name: &str,
     output_directory: &str,
     uncompress: bool,
     strip: bool,
+) -> Result<String, Error> {
+    download_file_once(url, file_name, output_directory, uncompress, strip, None).await
+}
+
+/// Like [`download_file`], but fails without uncompressing the file if its SHA-256 hash isn't
+/// the expected one. `None` skips the verification.
+async fn download_verified_file(
+    url: String,
+    file_name: &str,
+    output_directory: &str,
+    uncompress: bool,
+    strip: bool,
+    sha256: Option<&str>,
+) -> Result<String, Error> {
+    let download = || {
+        download_file_once(
+            url.clone(),
+            file_name,
+            output_directory,
+            uncompress,
+            strip,
+            sha256,
+        )
+    };
+    match download().await {
+        // The download may have resumed a bad partial file, which has been deleted.
+        Err(err @ Error::ChecksumMismatch { .. }) => {
+            warn!("{err}. Downloading it again from scratch");
+            download().await
+        }
+        result => result,
+    }
+}
+
+async fn download_file_once(
+    url: String,
+    file_name: &str,
+    output_directory: &str,
+    uncompress: bool,
+    strip: bool,
+    sha256: Option<&str>,
 ) -> Result<String, Error> {
     validate_download_file_name(file_name)?;
     let file_path = Path::new(output_directory).join(file_name);
@@ -393,6 +437,12 @@ pub async fn download_file(
     }
 
     download_file_with_resume(&url, file_name, &partial_file_path).await?;
+
+    if let Some(sha256) = sha256 {
+        // `file_name` is a local name, which doesn't identify the version or host.
+        let archive = url.rsplit('/').next().unwrap_or(file_name);
+        checksum::verify_sha256(&partial_file_path, archive, sha256).await?;
+    }
 
     if uncompress {
         extract_downloaded_file(file_name, &partial_file_path, output_directory, strip)?;
@@ -414,15 +464,20 @@ async fn install_all(
         tasks.spawn(async move {
             let retry_strategy = FixedInterval::from_millis(50).take(3);
             Retry::spawn(retry_strategy, || async {
-                let res = app.install().await;
-                if let Err(ref err) = res {
-                    warn!(
-                        "Installation for '{}' failed, retrying. Error: {}",
-                        app.name(),
-                        err
-                    );
-                }
-                res.map_err(RetryError::transient)
+                app.install().await.map_err(|err| match err {
+                    // The archive has already been downloaded twice.
+                    Error::ChecksumMismatch { .. } => {
+                        warn!("Installation for '{}' failed. Error: {err}", app.name());
+                        RetryError::permanent(err)
+                    }
+                    _ => {
+                        warn!(
+                            "Installation for '{}' failed, retrying. Error: {err}",
+                            app.name()
+                        );
+                        RetryError::transient(err)
+                    }
+                })
             })
             .await
         });
@@ -574,9 +629,8 @@ pub async fn install(args: InstallOpts, install_mode: InstallMode) -> Result<()>
     Ok(())
 }
 
-/// Queries the GitHub API and returns the JSON response.
-pub fn github_query(url: &str) -> Result<serde_json::Value, Error> {
-    debug!("Querying GitHub API: '{url}'");
+/// Returns the headers of GitHub API requests.
+fn github_headers(token: Option<&str>) -> Result<header::HeaderMap, Error> {
     let mut headers = header::HeaderMap::new();
     headers.insert(header::USER_AGENT, "espup".parse().unwrap());
     headers.insert(
@@ -585,21 +639,44 @@ pub fn github_query(url: &str) -> Result<serde_json::Value, Error> {
     );
 
     headers.insert("X-GitHub-Api-Version", "2022-11-28".parse().unwrap());
+    if let Some(token) = token {
+        info!("Using `GITHUB_TOKEN` to authenticate GitHub API requests");
+        let authorization = format!("Bearer {token}")
+            .parse()
+            .map_err(|_| Error::GithubTokenInvalid)?;
+        headers.insert(header::AUTHORIZATION, authorization);
+    }
+    Ok(headers)
+}
+
+/// Queries the GitHub API and returns the JSON response.
+pub fn github_query(url: &str) -> Result<serde_json::Value, Error> {
+    github_query_with(url, 5, Duration::from_secs(30))
+}
+
+/// Queries the GitHub API with a limit for the number of retries and the time of each request.
+fn github_query_with(
+    url: &str,
+    retries: usize,
+    timeout: Duration,
+) -> Result<serde_json::Value, Error> {
+    debug!("Querying GitHub API: '{url}'");
     // An empty token would still be sent and rejected with 401.
     let token = env::var("GITHUB_TOKEN")
         .ok()
         .filter(|token| !token.is_empty());
-    if let Some(token) = &token {
-        info!("Using `GITHUB_TOKEN` to authenticate GitHub API requests");
-        headers.insert("Authorization", format!("Bearer {token}").parse().unwrap());
-    }
+    let headers = github_headers(token.as_deref())?;
 
     let client = build_proxy_blocking_client()?;
 
     // Only retry transient failures: retrying authentication or rate limit
     // errors cannot succeed and consumes more of the rate limit.
-    retry(Fixed::from_millis(100).take(5), || {
-        let response = match client.get(url).headers(headers.clone()).send() {
+    retry(Fixed::from_millis(100).take(retries), || {
+        let mut request = client.get(url).headers(headers.clone());
+        if !disable_http_timeouts() {
+            request = request.timeout(timeout);
+        }
+        let response = match request.send() {
             Ok(response) => response,
             Err(err) => return OperationResult::Retry(Error::from(err)),
         };

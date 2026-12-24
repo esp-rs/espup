@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Verify the SHA-256 checksums of GCC, LLVM and Xtensa Rust archives before extracting them, if they are published (#623)
 
 ### Fixed
 - Fix slow shell startup by no longer checking `crates.io` for updates in the `completion` subcommand (#609)
