@@ -67,6 +67,10 @@ pub trait Installable {
     fn name(&self) -> String;
 }
 
+fn non_empty_env_var(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|value| !value.is_empty())
+}
+
 /// Get https proxy from environment variables(if any)
 ///
 /// sadly there is not standard on the environment variable name for the proxy, but it seems
@@ -85,13 +89,17 @@ pub trait Installable {
 /// use the default SOCKS port.
 fn https_proxy() -> Result<Option<reqwest::Proxy>, Error> {
     for name in ["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"] {
-        let Some(url) = env::var(name).ok().filter(|url| !url.is_empty()) else {
+        let Some(url) = non_empty_env_var(name) else {
             continue;
         };
         // Never log or return the URL, it may contain credentials.
         let proxy = reqwest::Proxy::https(&url).map_err(|_| Error::InvalidProxy(name))?;
         info!("Found HTTPS proxy in environment variable {name}");
-        return Ok(Some(proxy.no_proxy(reqwest::NoProxy::from_env())));
+        // `NoProxy::from_env` ignores `no_proxy` if `NO_PROXY` is empty.
+        let no_proxy = non_empty_env_var("NO_PROXY")
+            .or_else(|| non_empty_env_var("no_proxy"))
+            .and_then(|hosts| reqwest::NoProxy::from_string(&hosts));
+        return Ok(Some(proxy.no_proxy(no_proxy)));
     }
     Ok(None)
 }
@@ -1350,16 +1358,16 @@ mod tests {
 
         // Unescaped characters in the password must not disable the proxy.
         let proxy = format!("http://test-user:test^password@{address}");
-        for (no_proxy, uses_proxy) in [
-            ("", true),
-            ("example.com", true),
-            ("*", false),
-            ("example.com,localhost", false),
+        for (no_proxy_env, uses_proxy) in [
+            (vec![("NO_PROXY", "")], true),
+            (vec![("NO_PROXY", "example.com")], true),
+            (vec![("NO_PROXY", "*")], false),
+            (vec![("NO_PROXY", "example.com,localhost")], false),
+            (vec![("NO_PROXY", ""), ("no_proxy", "localhost")], false),
         ] {
-            let Some(logs) = run_in_child(
-                "no_proxy_bypasses_the_proxy",
-                &[("https_proxy", &proxy), ("NO_PROXY", no_proxy)],
-            ) else {
+            let mut proxy_env = vec![("https_proxy", proxy.as_str())];
+            proxy_env.extend(&no_proxy_env);
+            let Some(logs) = run_in_child("no_proxy_bypasses_the_proxy", &proxy_env) else {
                 // Nothing listens on port 1, so this fails with and without the proxy.
                 let client = build_proxy_blocking_client().unwrap();
                 client.get("https://localhost:1/").send().unwrap_err();
@@ -1367,7 +1375,7 @@ mod tests {
             };
             assert_no_credentials(&logs);
             let request = requests.try_iter().last();
-            assert_eq!(request.is_some(), uses_proxy, "NO_PROXY={no_proxy}");
+            assert_eq!(request.is_some(), uses_proxy, "{no_proxy_env:?}");
             if let Some(request) = request {
                 assert!(request.starts_with("connect localhost:1 "), "{request}");
                 // Lowercase Base64 of `test-user:test^password`.
