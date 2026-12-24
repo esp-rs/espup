@@ -146,15 +146,14 @@ pub fn delete_env_variable(key: &str) -> Result<(), Error> {
 /// Returns the absolute path to the export file, uses the DEFAULT_EXPORT_FILE if no arg is provided.
 pub fn get_export_file(export_file: Option<PathBuf>) -> Result<PathBuf, Error> {
     if let Some(export_file) = export_file {
-        if export_file.is_dir() {
+        // Joining an absolute path replaces the current directory.
+        let export_file = env::current_dir()?.join(export_file);
+        // The file is written at the end of the installation, so a missing
+        // directory has to be reported now.
+        if export_file.is_dir() || !export_file.parent().is_some_and(Path::is_dir) {
             return Err(Error::InvalidDestination(export_file.display().to_string()));
         }
-        if export_file.is_absolute() {
-            Ok(export_file)
-        } else {
-            let current_dir = env::current_dir()?;
-            Ok(current_dir.join(export_file))
-        }
+        Ok(export_file)
     } else {
         Ok(BaseDirs::new()
             .unwrap()
@@ -433,12 +432,20 @@ mod tests {
         );
 
         // Absolute path
-        let absolute = if cfg!(windows) {
-            PathBuf::from(r"C:\home\user\export.ps1")
-        } else {
-            PathBuf::from("/home/user/export.sh")
-        };
+        let temp_dir = TempDir::new().unwrap();
+        let absolute = temp_dir.path().join("export.sh");
         assert_eq!(get_export_file(Some(absolute.clone())).unwrap(), absolute);
+
+        // The directory of the file doesn't exist
+        for missing in [
+            temp_dir.path().join("missing").join("export.sh"),
+            PathBuf::from("missing/export.sh"),
+        ] {
+            assert!(matches!(
+                get_export_file(Some(missing)),
+                Err(Error::InvalidDestination(_))
+            ));
+        }
 
         // Path is a directory instead of a file
         assert!(matches!(

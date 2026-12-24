@@ -32,7 +32,7 @@ pub enum Error {
 
     #[diagnostic(code(espup::ivalid_destination))]
     #[error(
-        "Invalid export file destination: '{0}'. Please, use an absolute or releative path (including the file and its extension)"
+        "Invalid export file destination: '{0}'. Please, use an absolute or relative path (including the file and its extension) in an existing directory"
     )]
     InvalidDestination(String),
 

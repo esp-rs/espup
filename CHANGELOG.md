@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Don't reuse incomplete Xtensa Rust installations. Toolchains installed by older `espup` versions are reinstalled once (#620)
 - Reuse complete Xtensa Rust installations whose `rustc` can't be executed (#620)
 - Fix `uninstall` keeping the Xtensa Rust files of toolchains whose name contains a component name, such as `my-xtensa-esp-elf` (#620)
+- Check that the directory of `--export-file` exists before the installation, instead of failing after everything is installed (#621)
 
 ### Changed
 
