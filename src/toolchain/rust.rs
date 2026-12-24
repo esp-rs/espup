@@ -27,7 +27,10 @@ use std::{
 };
 #[cfg(unix)]
 use tempfile::tempdir_in;
-use tokio::fs::{remove_dir_all, remove_file};
+use tokio::{
+    fs::{remove_dir_all, remove_file},
+    task::block_in_place,
+};
 
 /// Xtensa Rust Toolchain repository
 const DEFAULT_XTENSA_RUST_REPOSITORY: &str =
@@ -281,42 +284,46 @@ impl Installable for XtensaRust {
 
             info!("Installing 'rust' component for Xtensa Rust toolchain");
 
-            if !Command::new("/usr/bin/env")
-                .arg("bash")
-                .arg(format!(
-                    "{}/rust-nightly-{}/install.sh",
-                    tmp_dir_path, self.host_triple,
-                ))
-                .arg(format!(
-                    "--destdir={}",
-                    self.toolchain_destination.display()
-                ))
-                .arg("--prefix=''")
-                .arg("--without=rust-docs-json-preview,rust-docs")
-                .arg("--disable-ldconfig")
-                .stdout(Stdio::null())
-                .output()?
-                .status
-                .success()
+            if !block_in_place(|| {
+                Command::new("/usr/bin/env")
+                    .arg("bash")
+                    .arg(format!(
+                        "{}/rust-nightly-{}/install.sh",
+                        tmp_dir_path, self.host_triple,
+                    ))
+                    .arg(format!(
+                        "--destdir={}",
+                        self.toolchain_destination.display()
+                    ))
+                    .arg("--prefix=''")
+                    .arg("--without=rust-docs-json-preview,rust-docs")
+                    .arg("--disable-ldconfig")
+                    .stdout(Stdio::null())
+                    .output()
+            })?
+            .status
+            .success()
             {
                 Self::uninstall(&self.toolchain_destination).await?;
                 return Err(Error::XtensaRust);
             }
 
             info!("Installing 'rust-src' component for Xtensa Rust toolchain");
-            if !Command::new("/usr/bin/env")
-                .arg("bash")
-                .arg(format!("{tmp_dir_path}/rust-src-nightly/install.sh"))
-                .arg(format!(
-                    "--destdir={}",
-                    self.toolchain_destination.display()
-                ))
-                .arg("--prefix=''")
-                .arg("--disable-ldconfig")
-                .stdout(Stdio::null())
-                .output()?
-                .status
-                .success()
+            if !block_in_place(|| {
+                Command::new("/usr/bin/env")
+                    .arg("bash")
+                    .arg(format!("{tmp_dir_path}/rust-src-nightly/install.sh"))
+                    .arg(format!(
+                        "--destdir={}",
+                        self.toolchain_destination.display()
+                    ))
+                    .arg("--prefix=''")
+                    .arg("--disable-ldconfig")
+                    .stdout(Stdio::null())
+                    .output()
+            })?
+            .status
+            .success()
             {
                 Self::uninstall(&self.toolchain_destination).await?;
                 return Err(Error::XtensaRustSrc);
@@ -390,26 +397,28 @@ impl Installable for RiscVTarget {
             self.stable_version
         );
 
-        if !Command::new("rustup")
-            .args([
-                "toolchain",
-                "install",
-                &self.stable_version,
-                "--profile",
-                "minimal",
-                "--component",
-                "rust-src",
-                "--target",
-                "riscv32imc-unknown-none-elf",
-                "--target",
-                "riscv32imac-unknown-none-elf",
-                "--target",
-                "riscv32imafc-unknown-none-elf",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?
-            .success()
+        if !block_in_place(|| {
+            Command::new("rustup")
+                .args([
+                    "toolchain",
+                    "install",
+                    &self.stable_version,
+                    "--profile",
+                    "minimal",
+                    "--component",
+                    "rust-src",
+                    "--target",
+                    "riscv32imc-unknown-none-elf",
+                    "--target",
+                    "riscv32imac-unknown-none-elf",
+                    "--target",
+                    "riscv32imafc-unknown-none-elf",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+        })?
+        .success()
         {
             return Err(Error::InstallRiscvTarget(self.stable_version.clone()));
         }

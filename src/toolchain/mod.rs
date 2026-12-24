@@ -29,7 +29,10 @@ use std::{
     time::Duration,
 };
 use tar::Archive;
-use tokio::{fs::remove_dir_all, task::JoinSet};
+use tokio::{
+    fs::remove_dir_all,
+    task::{JoinSet, block_in_place},
+};
 use tokio_retry2::{Retry, RetryError, strategy::FixedInterval};
 use tokio_stream::StreamExt;
 use xz2::read::XzDecoder;
@@ -199,8 +202,8 @@ impl DownloadPolicy {
 
 /// Runs a network operation, failing if it takes longer than `stall_timeout`.
 ///
-/// `reqwest` has a read timeout too, but it also fails when data has arrived in time and
-/// reading it was delayed, e.g. by another installer blocking the runtime.
+/// Blocking a runtime thread can keep data that has arrived in time from being received, which
+/// looks like a stall. Installers have to run long blocking work in `block_in_place`.
 async fn with_stall_timeout<T>(
     stall_timeout: Option<Duration>,
     operation: impl Future<Output = reqwest::Result<T>>,
@@ -479,7 +482,9 @@ pub async fn download_file(
     download_file_with_resume(&url, file_name, &partial_file_path, &policy).await?;
 
     if uncompress {
-        extract_downloaded_file(file_name, &partial_file_path, output_directory, strip)?;
+        block_in_place(|| {
+            extract_downloaded_file(file_name, &partial_file_path, output_directory, strip)
+        })?;
         remove_file(&partial_file_path)?;
     } else {
         debug!("Creating file: '{}'", file_path.display());
